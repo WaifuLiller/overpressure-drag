@@ -8,10 +8,6 @@ Needs the Door Kickers 2 Modloader (dk2ml) and Euphoria Ragdolls (subscribe to i
 
 The ragdoll physics come from Euphoria Ragdolls by bananaDevMan (MIT licence, see LICENSE_EuphoriaRagdolls.txt).
 
-## Building
-
-To build it, put this repo and overpressure-core (the shared engine and tools; not public yet) together in one folder (both keep the same layout: the mod in `Overpressure_Drag/`, its source under `tools/`, the shared engine and tools in core's `tools/`), then run its build script under `tools/` with the game closed. The plugins need the Door Kickers 2 Modloader (dk2ml) and the Windows SDK (Visual Studio 2022).
-
 ## The other OVERPRESSURE mods
 
 - [overpressure-doors](https://github.com/WaifuLiller/overpressure-doors)
