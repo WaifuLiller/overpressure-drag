@@ -39,7 +39,7 @@
 
 static float sqrt_nr(float x) { return x > 0 ? sqrtf(x) : 0; }
 
-DK2ML_PLUGIN_MANIFEST(DK2ML_API_VERSION, "OVERPRESSURE Drag", "0.28.1", "Liller", "", 114);   /* last: the game version it was made for (0.12.5: was misused as a build number) */
+DK2ML_PLUGIN_MANIFEST(DK2ML_API_VERSION, "OVERPRESSURE Drag", "0.28.2", "Liller", "", 114);   /* last: the game version it was made for (0.12.5: was misused as a build number) */
 
 #ifndef OPFX_DEBUG_KEYS
 #define OPFX_DEBUG_KEYS 0
@@ -1116,8 +1116,19 @@ static void menu_init(void)
     {
         unsigned char* mk = (unsigned char*)api->ResolveSymbol("CreateWaypointUIButton");
         uint32_t hsh = 0x811C9DC5u; if (mk) for (int i = 0; i < 64; i++) { hsh ^= mk[i]; hsh *= 0x01000193u; }
+        /* 0.28.2 (a player's log: "the game's option maker isn't the one it was made for" on the same 1.14 build): another
+         * mod had hooked it (QOL Tweaks' wheel events, likely), so its first bytes were a jump into that mod. A hook only
+         * replaces the entry: the body past the 21-byte prologue is checked instead, and the maker called as the game
+         * calls it (through that mod's hook) */
+        uint32_t tail = 0x811C9DC5u; if (mk) for (int i = 21; i < 64; i++) { tail ^= mk[i]; tail *= 0x01000193u; }
+        bool hooked = mk && (mk[0] == 0xE9 || mk[0] == 0xE8 || (mk[0] == 0xFF && mk[1] == 0x25) || ((mk[0] == 0x48 || mk[0] == 0x49) && (mk[1] == 0xB8 || mk[1] == 0xBB)));
         if (mk && g_v114 && hsh == 0x9946DA13u) g_makeOption = (MakeOptionFn)mk;
-        else api->Log("menu: no Drag option: the game's option maker isn't the one it was made for (game %u, found %p, body %08X)", api->GetGameVersion(), (void*)mk, hsh);
+        else if (mk && g_v114 && hooked && tail == 0xC3D8155Au) {
+            g_makeOption = (MakeOptionFn)mk;
+            api->Log("menu: the game's option maker is hooked by another mod (it starts %02X %02X); the rest of it is the one Drag was made for: Drag option on", mk[0], mk[1]);
+        }
+        else api->Log("menu: no Drag option: the game's option maker isn't the one it was made for (game %u, found %p, body %08X, past the entry %08X, starts %02X %02X)",
+                      api->GetGameVersion(), (void*)mk, hsh, tail, mk ? mk[0] : 0, mk ? mk[1] : 0);
     }
     void* tm = api->ResolveSymbol("textureManager");
     void* ev = api->ResolveSymbol("ActionWP_Client::OnChangeAction");
