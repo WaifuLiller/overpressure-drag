@@ -1,0 +1,5 @@
+# OVERPRESSURE Drag: its medkit
+@opfx_drag_medkit_name=2x Medkit
+@opfx_drag_medkit_desc=A trauma kit for getting a downed teammate back on their feet. Set it down by an incapacitated operator to revive them at about half health; anyone wounded within a metre is patched up too. Two uses. (OVERPRESSURE Drag)
+@opfx_drag_medkit_use_ttip=Medkit: revive a downed operator here
+@opfx_drag_medkit_empty_ttip=No medkits left

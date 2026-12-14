@@ -1,0 +1,26 @@
+<Entities>
+<!--
+	The blood trail a dragged body leaves (OVERPRESSURE Drag 0.19): floor decals spawned along the drag, the game's own
+	directional blood marks under names without "blood" in them, so OVERPRESSURE Core leaves them as they are.
+-->
+	<Entity name="OPFX Drag Smear 1" type="Decal" editorAutoHeight="true">
+		<PhysicalParams solid="false"/>
+		<RenderObject2D texture="blood_directional_01.tga" hideInGame="true"/>
+		<Decal size="1"/>
+	</Entity>
+	<Entity name="OPFX Drag Smear 2" type="Decal" editorAutoHeight="true">
+		<PhysicalParams solid="false"/>
+		<RenderObject2D texture="blood_directional_02.tga" hideInGame="true"/>
+		<Decal size="1"/>
+	</Entity>
+	<Entity name="OPFX Drag Smear 3" type="Decal" editorAutoHeight="true">
+		<PhysicalParams solid="false"/>
+		<RenderObject2D texture="blood_directional_03.tga" hideInGame="true"/>
+		<Decal size="1"/>
+	</Entity>
+	<Entity name="OPFX Drag Smear 4" type="Decal" editorAutoHeight="true">
+		<PhysicalParams solid="false"/>
+		<RenderObject2D texture="blood_directional_04.tga" hideInGame="true"/>
+		<Decal size="1"/>
+	</Entity>
+</Entities>

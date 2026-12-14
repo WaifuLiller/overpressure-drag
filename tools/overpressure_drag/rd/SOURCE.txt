@@ -1,0 +1,3 @@
+Ragdoll physics copied from Euphoria Ragdolls by bananaDevMan (MIT, see LICENSE):
+https://github.com/bananaDevMan/dk2-euphoria-ragdolls commit aa26bf92ba7a9c56cb545d83c777fac3246c6252, ragdoll/.
+Local changes (overpressure_drag): Grip in xpbd.h/.cpp StepFrame; Ragdoll::Hold/Release/Held/PelvisPos/HoldPoint.

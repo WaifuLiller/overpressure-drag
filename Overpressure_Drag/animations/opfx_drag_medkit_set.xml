@@ -1,0 +1,9 @@
+<!-- OVERPRESSURE Drag's medkit: kneel and work with the hands (the game's own equipment animations), no throw -->
+<AnimationSets>
+	<AnimationSet name="opfx_drag_medkit" inherit="default">
+		<Animation handle="idle_crouch" name="generic_equipment_use"/>
+		<Animation handle="operate_equipment" name="generic_equipment_use"/>
+		<Animation handle="change_in" name="crouch_down_device"/>
+		<Animation handle="change_out" name="crouch_up_device"/>
+	</AnimationSet>
+</AnimationSets>

@@ -1,0 +1,50 @@
+<!-- OVERPRESSURE Drag's medkit: a plain trauma kit that gets a downed operator back on their feet, with nothing but the
+     game itself (no other mod needed). As Blue Vector's trauma kit does it: a "grenade" with an invisible projectile, set
+     down at the operator's feet, whose blast is negative damage within 1 m. The game revives a body at exactly -10000
+     health (incapacitated) when negative damage of type 1 reaches it, to minus that damage: 60, about half an
+     operator's health (100 to 170), so being downed still costs something. Anyone wounded within 1 m is patched up by 60
+     too. Two a mission, in the support gear slot, for every playable unit. -->
+<Equipment>
+	<Bind eqp="OVERPRESSURE Medkit">
+		<to name="Rangers"/>
+		<to name="CIA"/>
+		<to name="Nowheraki"/>
+	</Bind>
+	<Grenade name="OVERPRESSURE Medkit" inventoryBinding="SupportGear1" unlockCost="0"
+			quantity="2"
+			tooltip="@opfx_drag_medkit_name"
+			description="@opfx_drag_medkit_desc"
+			img="data/models/equipment/opfx_drag_medkit_ui.tga"
+			animationSet="opfx_drag_medkit"
+			crouchOnUse="true"
+		>
+		<ConcealmentModifier add="-4"/>
+		<MobilityModifiers moveSpeedModifierPercent="-3" turnSpeedModifierPercent="-1"/>
+		<ModifiableParams
+			changeInTime="450"
+			changeOutTime="300"
+			throwTime="3500"
+			throwTimeCorner="3500"
+		/>
+		<Projectile
+			bodyTemplate="InvisibleProjectile"
+			soundUse="equip_charge"
+			soundExplosion="equip_charge"
+			friendlyFire="true"
+			triggerOnImpact="true"
+			triggerTimeAfterTargetHitMsec="0"
+			minVelocity="0"
+			maxVelocity="999"
+			acceleration="999"
+			mass="6500"
+			physicsDetonationForce="0"
+			audibleLaunchSoundRadius="0"
+			audibleDetonationSoundRadius="0">
+			<EffectRange radiusMeters="1">
+				<DamageEffect chancePercent="100" damage="-60" damageType="1"/>
+				<ScatterEffect chancePercent="100" armorPenetration="999"/>
+				<SmokeEffect durationMSec="0"/>
+			</EffectRange>
+		</Projectile>
+	</Grenade>
+</Equipment>

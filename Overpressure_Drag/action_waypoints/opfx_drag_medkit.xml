@@ -1,0 +1,9 @@
+<!-- OVERPRESSURE Drag's medkit in the ring menu: set it down by a downed operator (the game's own grenade order) -->
+<ActionWaypoints>
+	<wp type="THROW_GRENADE"
+		equipment="OVERPRESSURE Medkit"
+		ui_prefix="data/textures/gui_ingame/waypoints/opfx_drag_medkit"
+		ttip="@opfx_drag_medkit_use_ttip"
+		ttip_disabled="@menu_generic_cannot_use"
+		ttip_empty="@opfx_drag_medkit_empty_ttip"/>
+</ActionWaypoints>
