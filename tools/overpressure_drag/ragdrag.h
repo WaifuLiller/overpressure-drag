@@ -32,3 +32,11 @@ bool rag_torso(void* clientHuman, float* xz);  // where the body's middle is as 
 bool rag_grip(void* clientHuman, float* xyz);  // 0.15.0: where the hand holds it, world x y z (ragdoll hold point, else the neck)
 void rag_reset(void);                          // mission (re)start
 void rag_frame(void);                          // each frame: steps the bodies the game didn't animate (hidden in the fog)
+// Drag 0.29.0 (replays). The 12 segments' poses as 7 floats each: centre of mass x y z, rotation x y z w (world).
+#define RAG_SEGS 12
+int rag_bodies(void** humans, int max);          // the client humans with a (live) ragdoll now
+bool rag_pose(void* clientHuman, float* seg84, bool* asleep); // its pose now; asleep: let go and at rest. False: none
+// A replay: show this incapacitated client human in a recorded pose (its replay ragdoll made on first use, no physics);
+// age: s since that ragdoll started in the mission (the blend from the game's pose). False: can't (or a live ragdoll).
+bool rag_play(void* clientHuman, const float* seg84, float age);
+void rag_unplay(void* clientHuman);             // a replay's body goes back to the game's own pose

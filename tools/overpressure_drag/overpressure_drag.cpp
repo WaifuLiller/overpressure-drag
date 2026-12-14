@@ -19,6 +19,8 @@
  * Ragdoll drag (0.6): with ragdrag.cpp working, the grabbed body becomes a physics ragdoll (rd/, from Euphoria
  * Ragdolls, MIT) held by the top of the chest just in front of the dragger; its legs trail on the floor and catch on
  * things. On letting go it settles and stays where it lies. The plain drag above is the fallback.
+ * Replays (0.29.0): the bodies Drag moves are recorded with the mission and shown again in its replay (see "drags in
+ * replays" below).
  * Build: tools/overpressure_drag/build.ps1 (needs the Windows SDK). Installed in the Overpressure_Drag mod, and built
  * into OVERPRESSURE AIO.
  */
@@ -39,7 +41,7 @@
 
 static float sqrt_nr(float x) { return x > 0 ? sqrtf(x) : 0; }
 
-DK2ML_PLUGIN_MANIFEST(DK2ML_API_VERSION, "OVERPRESSURE Drag", "0.28.2", "Liller", "", 114);   /* last: the game version it was made for (0.12.5: was misused as a build number) */
+DK2ML_PLUGIN_MANIFEST(DK2ML_API_VERSION, "OVERPRESSURE Drag", "0.29.0", "Liller", "", 114);   /* last: the game version it was made for (0.12.5: was misused as a build number) */
 
 #ifndef OPFX_DEBUG_KEYS
 #define OPFX_DEBUG_KEYS 0
@@ -221,7 +223,9 @@ static Drag* drag_of_body(uint32_t id) { for (auto& d : g_drags) if (d.on && d.b
 static bool g_ragOn;
 /* bodies that have been dragged this mission: the game would replay their fall animation whenever their state changes */
 static uint32_t dragged[256]; static int nDragged;
-static bool was_dragged(uint32_t id) { for (int i = 0; i < nDragged; i++) if (dragged[i] == id) return true; return false; }
+static bool rp_track_body(uint32_t id);   /* 0.29.0: a body the replay plays a drag of */
+static bool replaying(void);
+static bool was_dragged(uint32_t id) { for (int i = 0; i < nDragged; i++) if (dragged[i] == id) return true; return replaying() && rp_track_body(id); }
 
 /* --- the dragger's stance and weapon, through the game's own commands ---
  * Human_Server::CmdQueueCrouch(bool) queues HUMAN_CMD_CROUCH / STANDUP (ProcessCmdCrouchToggle plays crouchDownTimeMsec,
@@ -862,6 +866,7 @@ struct OpfxDragRagdoll { uint32_t structSize; bool (*Collapse)(uint32_t id); };
 static bool collapse_body(uint32_t id)
 {
     if (g_noEuphoria || !g_ragOn || !g_useRagdoll) return false;
+    if (replaying()) return true;   /* 0.29.0: a replay shows the mission's own collapse (rp_play_tick) */
     unsigned char* c = find_by_id(g_clientList, id);
     if (!c || *(float*)(c + o_health) != INCAP_HP) return false;
     if (drag_of_body(id)) return true;   /* being dragged: already a ragdoll */
@@ -871,16 +876,248 @@ static bool collapse_body(uint32_t id)
     return true;
 }
 static const OpfxDragRagdoll g_ragIface = { sizeof(OpfxDragRagdoll), collapse_body };
+/* ---------------- 0.29.0: drags in replays (2026-12-14) ----------------
+ * A player: "Drag does not work in replay". A replay plays the mission's recorded snapshots and the server never runs.
+ * During a drag only the body's CLIENT copy moves (the server's gets the final spot on letting go, a ragdoll's once it
+ * is at rest) and the ragdoll is our own client physics, so the snapshots have none of it: in a replay the body lay
+ * where it fell and then jumped to where it was left. The dragger's walk, crouch, sidearm and look are the server's and
+ * are in the snapshots.
+ * So during a mission every body Drag moves is recorded against the game clock (GameCommon::m_gameTime, which a replay
+ * runs on too), up to 15 times a second while it moves: a ragdoll's 12 segment poses, or a plain drag's spot and
+ * facing, and who is holding it. It is kept in the mission's replay file (dk2ml's replay data, key
+ * "liller.overpressure.drag"). While a replay plays, each recorded body is shown in its recorded pose for that moment
+ * (no physics: skipping back and forth shows the same), and the dragger's left hand goes on it as in the mission.
+ * Before a body's first moment, and after a plain drag let go, the body is the game's. Old replays have no such data:
+ * nothing changes for them. */
+#pragma pack(push, 1)
+struct RpKey { int32_t t; uint32_t body, dragger; uint8_t flags, pad[3]; float x, y, z, fx, fz; int16_t seg[RAG_SEGS][7]; };
+#pragma pack(pop)
+static_assert(sizeof(RpKey) == 204, "RpKey");
+enum { RPK_RAG = 1, RPK_END = 2, RPK_PRE = 4 };   /* seg holds a ragdoll pose / the game's own from here / where it lay before (game's own) */
+#define RP_MAX 5000   /* 5000 x 204 bytes: just under dk2ml's 1 MB a key; about 5.5 minutes of bodies moving */
+#define RP_STEP 66    /* ms between a moving body's poses */
+static RpKey g_rpRec[RP_MAX]; static int g_nRpRec; static bool g_rpFull;   /* this mission's */
+static RpKey g_rpPlay[RP_MAX]; static int g_rpRun[RP_MAX]; static int g_nRpPlay;   /* the replay's, by body then time; g_rpRun: where each key's ragdoll began */
+struct RpRecBody { uint32_t id, dragger; int32_t lastT; bool asleep, ended; RpKey last; };
+static RpRecBody g_rpBodies[64]; static int g_nRpBodies; static int32_t g_rpClock = -1;
+struct RpTrack { uint32_t id; int first, end; bool playing, rag, failed; uint32_t dragger; };
+static RpTrack g_rpTracks[64]; static int g_nRpTracks; static int g_rpLogs;
+static bool client_ms(int32_t* t)
+{
+    static int32_t off = -2; if (off == -2) off = api->GetFieldOffset("GameCommon", "m_gameTime");
+    if (!g_clientPtr || !*g_clientPtr || off < 0) return false;
+    *t = *(const int32_t*)((const unsigned char*)*g_clientPtr + off); return true;
+}
+static int16_t q16(float v, float scale) { float s = v * scale; if (s > 32767.0f) s = 32767.0f; if (s < -32767.0f) s = -32767.0f; return (int16_t)lrintf(s); }
+/* positions in millimetres from the pelvis (whose own is x y z), rotations x 32767 */
+static void rp_pack(RpKey& k, const float* seg)
+{
+    k.x = seg[0]; k.y = seg[1]; k.z = seg[2];
+    for (int s = 0; s < RAG_SEGS; s++) {
+        const float* o = seg + 7 * s;
+        for (int j = 0; j < 3; j++) k.seg[s][j] = q16(o[j] - seg[j], 1000.0f);
+        for (int j = 0; j < 4; j++) k.seg[s][3 + j] = q16(o[3 + j], 32767.0f);
+    }
+}
+static void rp_unpack(const RpKey& k, float* seg)
+{
+    const float pel[3] = { k.x, k.y, k.z };
+    for (int s = 0; s < RAG_SEGS; s++) {
+        float* o = seg + 7 * s;
+        for (int j = 0; j < 3; j++) o[j] = pel[j] + k.seg[s][j] / 1000.0f;
+        float q[4], l = 0; for (int j = 0; j < 4; j++) { q[j] = k.seg[s][3 + j] / 32767.0f; l += q[j] * q[j]; }
+        l = l > 1e-8f ? 1.0f / sqrtf(l) : 0.0f; if (!l) { q[3] = 1; l = 1; }
+        for (int j = 0; j < 4; j++) o[3 + j] = q[j] * l;
+    }
+}
+static void rp_add(const RpKey& k)
+{
+    if (g_nRpRec >= RP_MAX) {
+        if (!g_rpFull) { g_rpFull = true; api->Log("replay: this mission's drags fill Drag's share of the replay (%d poses): later ones won't show in its replay", RP_MAX); }
+        return;
+    }
+    g_rpRec[g_nRpRec++] = k;
+}
+static void rp_rec_clear(void) { g_nRpRec = 0; g_nRpBodies = 0; g_rpFull = false; g_rpClock = -1; }
+/* each frame of a mission (not a replay): a pose for every body Drag moves */
+static void rp_rec_tick(void)
+{
+    int32_t t; if (!client_ms(&t)) return;
+    if (g_rpClock >= 0 && t + 1000 < g_rpClock) rp_rec_clear();   /* the clock went back: a new mission or a restart */
+    g_rpClock = t;
+    uint32_t seen[64]; int nSeen = 0;
+    /* the bodies: every live ragdoll (dragged, let go and settling, collapsed for Medical) and every plain drag */
+    struct Cand { unsigned char* c; uint32_t id; bool rag; const Drag* d; } cand[64]; int nc = 0;
+    if (g_ragOn) { void* hs[32]; int n = rag_bodies(hs, 32);
+        for (int i = 0; i < n && nc < 64; i++) { unsigned char* c = (unsigned char*)hs[i]; uint32_t id = *(uint32_t*)(c + o_id); cand[nc++] = { c, id, true, drag_of_body(id) }; } }
+    for (auto& d : g_drags) if (d.on && !d.rag && nc < 64) {
+        bool dup = false; for (int i = 0; i < nc; i++) if (cand[i].id == d.body) dup = true;
+        unsigned char* c = dup ? NULL : find_by_id(g_clientList, d.body); if (c) cand[nc++] = { c, d.body, false, &d }; }
+    for (int i = 0; i < nc; i++) {
+        const Cand& k = cand[i]; uint32_t dragger = k.d ? k.d->dragger : 0;
+        RpKey key = {}; key.t = t; key.body = k.id; key.dragger = dragger;
+        bool asleep = false;
+        if (k.rag) {
+            float seg[7 * RAG_SEGS]; if (!rag_pose(k.c, seg, &asleep)) continue;
+            rp_pack(key, seg); key.flags = RPK_RAG;
+            const float* f = (const float*)(k.c + o_fwd); key.fx = f[0]; key.fz = f[2];
+        } else {
+            key.x = k.d->moved ? k.d->at[0] : org(k.c)[0]; key.y = org(k.c)[1]; key.z = k.d->moved ? k.d->at[1] : org(k.c)[2];
+            key.fx = k.d->face[0]; key.fz = k.d->face[1];
+        }
+        if (nSeen < 64) seen[nSeen++] = k.id;
+        RpRecBody* rb = NULL; for (int j = 0; j < g_nRpBodies; j++) if (g_rpBodies[j].id == k.id) { rb = &g_rpBodies[j]; break; }
+        if (!rb) {
+            if (g_nRpBodies >= 64) continue;
+            rb = &g_rpBodies[g_nRpBodies++]; memset(rb, 0, sizeof *rb); rb->id = k.id; rb->ended = true;
+            /* where it lay before Drag touched it: its server copy, which stays there until the drag ends */
+            unsigned char* b = find_by_id(g_serverList, k.id); const unsigned char* w = b ? b : k.c;
+            RpKey pre = {}; pre.t = t; pre.body = k.id; pre.flags = RPK_PRE;
+            pre.x = org((unsigned char*)w)[0]; pre.y = org((unsigned char*)w)[1]; pre.z = org((unsigned char*)w)[2];
+            const float* f = (const float*)(w + o_fwd); pre.fx = f[0]; pre.fz = f[2];
+            rp_add(pre);
+        }
+        bool change = rb->ended || dragger != rb->dragger || ((rb->last.flags & RPK_RAG) != 0) != k.rag;
+        if (!change && asleep && rb->asleep) continue;                                   /* at rest: its last pose holds */
+        if (!change && !(asleep && !rb->asleep) && t - rb->lastT < RP_STEP) continue;    /* (falling asleep: its final pose) */
+        rp_add(key);
+        rb->lastT = t; rb->dragger = dragger; rb->asleep = asleep; rb->ended = false; rb->last = key;
+    }
+    /* a body no longer moved by Drag (a plain drag let go, a ragdoll dropped): the game's own from here */
+    for (int j = 0; j < g_nRpBodies; j++) {
+        RpRecBody& rb = g_rpBodies[j]; if (rb.ended) continue;
+        bool in = false; for (int i = 0; i < nSeen; i++) if (seen[i] == rb.id) in = true;
+        if (in) continue;
+        RpKey e = rb.last; e.t = t; e.flags = RPK_END; e.dragger = 0;
+        rp_add(e); rb.ended = true; rb.dragger = 0;
+    }
+}
+static void rp_save(DK2ML_ReplayWriter* out, void* u)
+{
+    (void)u;
+    if (!g_nRpRec) return;
+    uint32_t hdr[3] = { 1u /* version */, (uint32_t)g_nRpRec, (uint32_t)sizeof(RpKey) };
+    api->ReplayWrite(out, hdr, sizeof hdr);
+    api->ReplayWrite(out, g_rpRec, sizeof(RpKey) * (size_t)g_nRpRec);
+    LOGV("replay: %d pose(s) of %d dragged bod%s kept in the replay file", g_nRpRec, g_nRpBodies, g_nRpBodies == 1 ? "y" : "ies");
+    rp_rec_clear();   /* kept: the next mission starts afresh */
+}
+static void rp_load(const void* data, size_t size, void* u)
+{
+    (void)u;
+    for (int i = 0; i < g_nRpTracks; i++) g_rpTracks[i].playing = false;   /* a replay's bodies are made again (rp_play_tick drops stale ones) */
+    g_nRpPlay = 0; g_nRpTracks = 0; g_rpLogs = 0;
+    const unsigned char* p = (const unsigned char*)data;
+    if (!p || size < 12) return;
+    uint32_t hdr[3]; memcpy(hdr, p, 12);
+    if (hdr[0] != 1 || hdr[2] != sizeof(RpKey) || hdr[1] > RP_MAX || 12 + (size_t)hdr[1] * sizeof(RpKey) > size) {
+        api->Log("replay: Drag's data not read (version %u, %u poses of %u bytes, %zu bytes)", hdr[0], hdr[1], hdr[2], size); return;
+    }
+    /* by body (up to 64), each body's poses in the time order they were recorded in */
+    auto key_at = [&](uint32_t i, RpKey* k) { memcpy(k, p + 12 + (size_t)i * sizeof(RpKey), sizeof *k);
+        return isfinite(k->x) && isfinite(k->y) && isfinite(k->z) && isfinite(k->fx) && isfinite(k->fz) && k->body != 0; };
+    uint32_t ids[64]; int nIds = 0; RpKey k;
+    for (uint32_t i = 0; i < hdr[1]; i++) {
+        if (!key_at(i, &k)) continue;
+        bool known = false; for (int j = 0; j < nIds; j++) if (ids[j] == k.body) known = true;
+        if (!known && nIds < 64) ids[nIds++] = k.body;
+    }
+    int n = 0;
+    for (int b = 0; b < nIds; b++) {
+        int first = n; int32_t lastT = INT32_MIN;
+        for (uint32_t i = 0; i < hdr[1]; i++)
+            if (key_at(i, &k) && k.body == ids[b] && k.t >= lastT) { lastT = k.t; g_rpRun[n] = (k.flags & RPK_RAG) && n > first && (g_rpPlay[n - 1].flags & RPK_RAG) ? g_rpRun[n - 1] : n; g_rpPlay[n++] = k; }
+        if (n > first) { RpTrack& tr = g_rpTracks[g_nRpTracks++]; memset(&tr, 0, sizeof tr); tr.id = ids[b]; tr.first = first; tr.end = n; }
+    }
+    g_nRpPlay = n;   /* g_rpRun: a ragdoll runs from its first RAG pose until an END or PRE */
+    LOGV("replay: %d pose(s) of %d dragged bod%s to play back", n, g_nRpTracks, g_nRpTracks == 1 ? "y" : "ies");
+}
+/* the replay is past the moment Drag first moved this body (its fall played already: from here its state is picked
+ * afresh without the fall, as in the mission) */
+static bool rp_track_body(uint32_t id)
+{
+    int32_t t; if (!client_ms(&t)) return false;
+    for (int i = 0; i < g_nRpTracks; i++) if (g_rpTracks[i].id == id) return g_rpPlay[g_rpTracks[i].first].t <= t;
+    return false;
+}
+static void rp_stop(RpTrack& tr, unsigned char* c, const RpKey* pre)
+{
+    if (c) rag_unplay(c);   /* also a replay's body left from before a restart or a skip */
+    if (!tr.playing) return;
+    if (c && pre) { float fwd[3] = { pre->fx, 0.0f, pre->fz }; place(c, pre->x, pre->z, fwd, true); }   /* skipped back to before the drag */
+    tr.playing = tr.rag = false; tr.dragger = 0;
+}
+/* each frame of a replay: every recorded body in its pose for the replay's moment */
+static void rp_play_tick(void)
+{
+    int32_t t; if (!g_nRpTracks || !client_ms(&t)) return;
+    for (int i = 0; i < g_nRpTracks; i++) {
+        RpTrack& tr = g_rpTracks[i];
+        unsigned char* c = find_by_id(g_clientList, tr.id);
+        if (!c) { tr.playing = tr.rag = false; tr.dragger = 0; continue; }   /* not made yet, or gone (its ragdoll goes with it) */
+        int a = -1; { int lo = tr.first, hi = tr.end; while (lo < hi) { int m = (lo + hi) / 2; if (g_rpPlay[m].t <= t) lo = m + 1; else hi = m; } a = lo - 1; }
+        const RpKey* pre = (g_rpPlay[tr.first].flags & RPK_PRE) ? &g_rpPlay[tr.first] : NULL;
+        if (a < tr.first) { rp_stop(tr, c, pre); continue; }   /* before it was ever moved */
+        const RpKey& A = g_rpPlay[a];
+        if (A.flags & (RPK_END | RPK_PRE)) { rp_stop(tr, c, (A.flags & RPK_PRE) ? &A : NULL); continue; }
+        if (*(float*)(c + o_health) != INCAP_HP) { rp_stop(tr, c, NULL); continue; }   /* revived (or dead) by then */
+        /* between two poses close in time: in between; a longer gap was a body at rest (its last pose held) */
+        const RpKey* B = a + 1 < tr.end ? &g_rpPlay[a + 1] : NULL;
+        float f = 0;
+        if (B && !(B->flags & (RPK_END | RPK_PRE)) && (B->flags & RPK_RAG) == (A.flags & RPK_RAG) && B->t - A.t <= 3 * RP_STEP && B->t > A.t) f = (float)(t - A.t) / (float)(B->t - A.t);
+        if (f > 1) f = 1;
+        bool shown = false;
+        if ((A.flags & RPK_RAG) && g_ragOn && !tr.failed) {
+            float sa[7 * RAG_SEGS], sb[7 * RAG_SEGS]; rp_unpack(A, sa);
+            if (f > 0) {
+                rp_unpack(*B, sb);
+                for (int s = 0; s < RAG_SEGS; s++) {
+                    float* o = sa + 7 * s; const float* q = sb + 7 * s;
+                    for (int j = 0; j < 3; j++) o[j] += (q[j] - o[j]) * f;
+                    float d = o[3] * q[3] + o[4] * q[4] + o[5] * q[5] + o[6] * q[6], sg = d < 0 ? -1.0f : 1.0f, l = 0;
+                    for (int j = 3; j < 7; j++) { o[j] += (q[j] * sg - o[j]) * f; l += o[j] * o[j]; }
+                    l = l > 1e-8f ? 1.0f / sqrtf(l) : 1.0f; for (int j = 3; j < 7; j++) o[j] *= l;
+                }
+            }
+            float age = (float)(t - g_rpPlay[g_rpRun[a]].t) / 1000.0f;
+            if (rag_play(c, sa, age)) { shown = true; tr.rag = true; }
+            else if (!tr.failed) { tr.failed = true; LOGV("replay: %s's ragdoll pose can't be shown: its spot only", name_of(c)); }
+        }
+        if (!shown) {   /* a plain drag (or no ragdoll here): the body's spot and facing */
+            if (tr.rag) { rag_unplay(c); tr.rag = false; }
+            float x = A.x, z = A.z, fx = A.fx, fz = A.fz;
+            if (f > 0) { x += (B->x - x) * f; z += (B->z - z) * f; fx += (B->fx - fx) * f; fz += (B->fz - fz) * f; }
+            float l = sqrt_nr(fx * fx + fz * fz); if (l < 1e-3f) { fx = 0; fz = 1; l = 1; }
+            float fwd[3] = { fx / l, 0.0f, fz / l };
+            place(c, x, z, fwd, true);
+        }
+        if (!tr.playing && g_rpLogs < 8) { g_rpLogs++; LOGV("replay: %s's drag played back from %d ms", name_of(c), (int)A.t); }
+        tr.playing = true; tr.dragger = A.dragger;
+    }
+}
+/* a replay's dragger: their hand on the body they held at this moment */
+static bool rp_grip(uint32_t dragger, float* xyz, uint32_t* body)
+{
+    for (int i = 0; i < g_nRpTracks; i++) {
+        const RpTrack& tr = g_rpTracks[i]; if (!tr.playing || tr.dragger != dragger) continue;
+        unsigned char* c = find_by_id(g_clientList, tr.id); if (!c || !rag_grip(c, xyz)) return false;
+        if (body) *body = tr.id;
+        return true;
+    }
+    return false;
+}
 static void on_frame(const DK2ML_Event* e, void* u)
 {
     (void)u; if (g_noEuphoria) return;
     if (e) g_frameEvTick = GetTickCount();
-    if (replaying()) return;   /* 0.25.0 (code check 5) */
-    {   /* 0.20: the dragger's left hand on the body */
+    float dt; {
         static LARGE_INTEGER f, last; LARGE_INTEGER c; if (!f.QuadPart) QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c);
-        float dt = last.QuadPart ? (float)(c.QuadPart - last.QuadPart) / (float)f.QuadPart : 0.0f; last = c;
-        hand_frame(dt > 0.1f ? 0.1f : dt, grip_of);
+        dt = last.QuadPart ? (float)(c.QuadPart - last.QuadPart) / (float)f.QuadPart : 0.0f; last = c; if (dt > 0.1f) dt = 0.1f;
     }
+    /* 0.25.0 (code check 5): nothing of Drag's is simulated while a replay plays. 0.29.0: the mission's recorded drags are
+     * shown instead, the draggers' hands on them */
+    if (replaying()) { rp_play_tick(); hand_frame(dt, rp_grip); if (g_ragOn) rag_frame(); return; }
+    hand_frame(dt, grip_of);   /* 0.20: the dragger's left hand on the body */
     if (api->IsGameFocused()) {
 #if OPFX_DEBUG_KEYS   /* 0.12.4: the F3 / F4 keys too (early test controls); the ring menu's Drag and Drop are the way in */
         bool down = (GetAsyncKeyState(KEY_DRAG) & 0x8000) != 0; if (down && !was) try_grab(); was = down;
@@ -902,6 +1139,7 @@ static void on_frame(const DK2ML_Event* e, void* u)
     for (auto& d : g_drags) { g_cur = &d; trail_tick(); drag_tick(); }
     if (g_ragOn) rag_frame();
     g_cur = g_drags;
+    rp_rec_tick();   /* 0.29.0: for the replay */
 }
 /* drags and drops ordered from the ring menu: one of each per operator (0.12.2: there was one in all, and a second
  * operator's order silently replaced the first) */
@@ -920,7 +1158,8 @@ static DropOrder* drop_of(uint32_t d, bool add)
     return NULL;
 }
 static void on_map(const DK2ML_Event* e, void* u) { (void)e; (void)u; if (g_noEuphoria) return; g_smears = 0; memset(g_drags, 0, sizeof g_drags); g_cur = g_drags; rescue_reset(); memset(g_P, 0, sizeof g_P); memset(g_Q, 0, sizeof g_Q); nDragged = 0; nFell = 0; rag_reset(); g_wetN = g_wetHead = 0;
-    hand_reset(); menu_reset(); }   /* 0.25.0 (code check 3, 4) */
+    hand_reset(); menu_reset();
+    for (int i = 0; i < g_nRpTracks; i++) { g_rpTracks[i].playing = g_rpTracks[i].rag = g_rpTracks[i].failed = false; g_rpTracks[i].dragger = 0; } }   /* 0.29.0: rag_reset took the replay's bodies */   /* 0.25.0 (code check 3, 4) */
 static void place_client(void* e, float x, float z, const float* fwd) { place((unsigned char*)e, x, z, fwd, true); }
 
 /* --- "Drag" in the waypoint ring menu ---
@@ -2114,6 +2353,11 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* a, const DK2ML_PluginInfo* in
     if (api->PublishInterface("liller.overpressure.drag.rescue", 1, &g_rescueIface) != DK2ML_OK) api->Log("drag rescue: interface not published");
     g_ragOn = rag_init(api, place_client, rag_settled);
     hand_init(api);   /* 0.20 */
+    /* 0.29.0: drags in replays */
+    if (api->structSize > offsetof(DK2ML_API, AddReplayData) && api->AddReplayData && g_clientPtr && api->GetFieldOffset("GameCommon", "m_gameTime") >= 0) {
+        DK2ML_ReplayData rd = {}; rd.structSize = sizeof rd; rd.key = "liller.overpressure.drag"; rd.save = rp_save; rd.load = rp_load;
+        if (api->AddReplayData(&rd) != DK2ML_OK) api->Log("replays: drags not kept (replay data refused)");
+    } else api->Log("replays: drags not kept (no replay data in this loader, or no game clock)");
     menu_init();
     settings_menu();
     api->Log("ragdoll drag %s", g_ragOn ? "on" : "off (plain drag)");

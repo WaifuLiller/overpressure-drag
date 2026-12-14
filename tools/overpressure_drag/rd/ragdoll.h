@@ -168,6 +168,11 @@ class Ragdoll {
     V3 PelvisPos() const { return bodies_.empty() ? V3{} : bodies_[Seg::Pelvis].x; }
     V3 HoldPoint() const { return bodies_.empty() ? V3{} : bodies_[Seg::Chest].WorldPoint(capsules_[Seg::Chest].b); }
 
+    // overpressure_drag 0.29.0 (replays): a segment's pose (centre of mass, rotation), to record it, and set back from a
+    // recording without any physics (BoneWorld and HoldPoint then give that pose's bones)
+    void GetSegPose(int s, V3* x, Q* q) const { *x = bodies_[s].x; *q = bodies_[s].q; }
+    void SetSegPose(int s, V3 x, Q q) { Body& b = bodies_[s]; b.x = b.xPrev = x; b.q = b.qPrev = q; b.v = b.omega = V3{}; }
+
     void SetFloorOnly(bool on) { floorOnly_ = on; } // contacts with the floor only (unsnag)
     void SetLimbsFloorOnly(bool on) { limbsFloorOnly_ = on; } // arms and legs: the floor only (overpressure_drag, while dragged)
     int Recoveries() const { return recoveries_; }  // blow-ups undone so far

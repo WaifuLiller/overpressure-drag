@@ -191,6 +191,8 @@ struct Body {
     // showed heads, hands and feet snapping 0.2 m in the first two frames: the solver forcing joints the downed pose had
     // bent past their limits back at once). The physics runs from the first frame; only what is drawn eases in.
     Mat34 startW[kMaxNodes]; float age = 0; bool blending = false;
+    // Drag 0.29.0: a replay's body, shown in the poses the mission recorded (rag_play): no physics, nothing reported
+    bool play = false;
 };
 constexpr float kBlendIn = 0.3f;
 struct Q4 { float x, y, z, w; };
@@ -389,6 +391,17 @@ bool StepBody(Body* b, void* am)
     if (!InList(b->human) || F<void*>(b->human, o_animMgr) != am) { Drop(b, "gone"); return false; }
     if (F<float>(b->human, o_health) != kIncap) { Drop(b, "no longer incapacitated"); return false; } // Euphoria takes a real death
     if (F<int32_t>(am, o_numNodes) != b->n) { Drop(b, "skeleton changed"); return false; }
+    if (b->play) { // Drag 0.29.0: a replay: the pose rag_play set, the entity at its pelvis (as below), the bones
+        rd::V3 p = b->rag.PelvisPos(), h = b->rag.HoldPoint();
+        double fx = h.x - p.x, fz = h.z - p.z, fl = std::sqrt(fx * fx + fz * fz);
+        if (fl > 0.05) { b->face[0] = float(fx / fl); b->face[1] = float(fz / fl); }
+        float fwd[3] = {b->face[0], 0, b->face[1]};
+        if (std::fabs(float(p.x) - b->placedAt[0]) >= 0.005f || std::fabs(float(p.z) - b->placedAt[1]) >= 0.005f) {
+            g_place(b->human, float(p.x), float(p.z), fwd); b->placedAt[0] = float(p.x); b->placedAt[1] = float(p.z);
+        }
+        WritePose(*b, am);
+        return true;
+    }
     const double dt = g_dtMs / 1000.0;
     if (b->held && dt > 0) {
         // the hand: kReach in front of the dragger towards the body, kHoldH above the floor, eased in from the grab
@@ -572,26 +585,22 @@ bool rag_init(const DK2ML_API* a, RagPlaceFn place, RagPlaceFn settled)
     return true;
 }
 
-bool rag_grab(void* h)
+// a ragdoll for this client human, started from its pose as drawn (in the list, not held); null: none
+static Body* MakeBody(void* h)
 {
-    if (Body* b = Find(h)) {
-        b->held = true; b->heldFor = 0; b->holdStart = b->rag.HoldPoint();
-        LOGV("ragdoll held again");
-        return true;
-    }
     if (g_bodies.size() >= kMaxBodies)   // full: the oldest body lying at rest gives up its ragdoll (it goes back to the game's pose)
         for (Body* x : g_bodies) if (!x->held && x->settled) { Drop(x, "oldest body at rest, making room"); break; }
-    if (g_bodies.size() >= kMaxBodies) { LOGV("ragdoll: %zu bodies already, using the plain drag", g_bodies.size()); return false; }   // 0.25.0 (code check 11): Medical retries each tick
+    if (g_bodies.size() >= kMaxBodies) { LOGV("ragdoll: %zu bodies already, using the plain drag", g_bodies.size()); return nullptr; }   // 0.25.0 (code check 11): Medical retries each tick
     void* am = F<void*>(h, o_animMgr);
     int n = am ? F<int32_t>(am, o_numNodes) : 0;
-    if (n < 1 || n > kMaxNodes) { LOGV("ragdoll: no skeleton (%d nodes)", n); return false; }
+    if (n < 1 || n > kMaxNodes) { LOGV("ragdoll: no skeleton (%d nodes)", n); return nullptr; }
     Body* b = new Body;
     b->human = h; b->am = am; b->n = n;
     const char* missing = "";
     if (!ParentIndices(am, n, b->parent) || !BuildMap(am, &b->map, &missing)) {
         LOGV("ragdoll: skeleton not usable (missing %s)", missing);
         delete b;
-        return false;
+        return nullptr;
     }
     static Mat34 bind[kMaxNodes], pose[kMaxNodes];
     const Mat34* invBind = reinterpret_cast<const Mat34*>(static_cast<char*>(am) + o_invBind);
@@ -607,14 +616,30 @@ bool rag_grab(void* h)
     if (!b->rag.Init(b->map, n, bind, pose, pose, 1.0 / 60, b->floorY, params)) {
         LOGV("ragdoll: Init rejected the skeleton");
         delete b;
-        return false;
+        return nullptr;
     }
-    b->held = true; b->heldFor = 0; b->holdStart = b->rag.HoldPoint();
     for (int i = 0; i < n; ++i) b->startW[i] = pose[i];   // 0.24.7: what the blend-in starts from
     b->age = 0; b->blending = true;
     Vec3 f = V(h, o_fwd);
     b->face[0] = f.x; b->face[1] = f.z;
     g_bodies.push_back(b);
+    return b;
+}
+
+bool rag_grab(void* h)
+{
+    if (Body* b = Find(h)) {
+        if (b->play) return false; // Drag 0.29.0: a replay's body is the recording's
+        b->held = true; b->heldFor = 0; b->holdStart = b->rag.HoldPoint();
+        LOGV("ragdoll held again");
+        return true;
+    }
+    Body* b = MakeBody(h);
+    if (!b) return false;
+    const int n = b->n;
+    void* am = b->am;
+    const Mat34 tr = EntityTr(h);
+    b->held = true; b->heldFor = 0; b->holdStart = b->rag.HoldPoint();
     rd::V3 p = b->rag.PelvisPos();
     LOGV("ragdoll start: %d bones, pelvis %.2f m above the floor, chest top %.2f m", n, p.y - b->floorY, b->holdStart.y - b->floorY);
     if (OPFX_PROBE_LOGS && g_probeBodies < 8) {   // 0.24.6 probe (a tuning probe: off)
@@ -686,4 +711,53 @@ bool rag_grip(void* h, float* xyz)
     Vec3 p = rd::TransformPoint(EntityTr(h), NGlobal(NodeAt(am, k)).Translation());
     xyz[0] = float(p.x); xyz[1] = float(p.y); xyz[2] = float(p.z);
     return true;
+}
+
+// ---- Drag 0.29.0: replays ----
+int rag_bodies(void** humans, int max)
+{
+    int k = 0;
+    for (Body* b : g_bodies) if (!b->play && k < max) humans[k++] = b->human;
+    return k;
+}
+
+bool rag_pose(void* h, float* seg, bool* asleep)
+{
+    Body* b = Find(h);
+    if (!b || b->play || !b->rag.Active()) return false;
+    for (int s = 0; s < rd::kSegCount; ++s) {
+        rd::V3 x; rd::Q q; b->rag.GetSegPose(s, &x, &q);
+        float* o = seg + 7 * s;
+        o[0] = float(x.x); o[1] = float(x.y); o[2] = float(x.z);
+        o[3] = float(q.x); o[4] = float(q.y); o[5] = float(q.z); o[6] = float(q.w);
+    }
+    if (asleep) *asleep = !b->held && b->rag.Asleep();
+    return true;
+}
+
+bool rag_play(void* h, const float* seg, float age)
+{
+    Body* b = Find(h);
+    if (b && !b->play) return false; // a live ragdoll (not in a replay): leave it
+    if (!b) {
+        if (!InList(h) || F<float>(h, o_health) != kIncap) return false;
+        b = MakeBody(h);
+        if (!b) return false;
+        b->play = true; b->settled = true; b->held = false;
+        LOGV("replay: a recorded body's ragdoll pose shown (%d bones)", b->n);
+    }
+    for (int s = 0; s < rd::kSegCount; ++s) {
+        const float* o = seg + 7 * s;
+        b->rag.SetSegPose(s, rd::V3{o[0], o[1], o[2]}, rd::Q{o[3], o[4], o[5], o[6]});
+    }
+    // the blend from the game's pose, as at a grab, only when the replay is at the ragdoll's start (not skipped into)
+    b->age = age;
+    b->blending = age < kBlendIn;
+    return true;
+}
+
+void rag_unplay(void* h)
+{
+    Body* b = Find(h);
+    if (b && b->play) Drop(b, "replay: the game's own pose again");
 }
