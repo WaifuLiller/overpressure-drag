@@ -16,7 +16,3 @@ To build it, put this repo and overpressure-core (the shared engine and tools; n
 
 - [overpressure-doors](https://github.com/WaifuLiller/overpressure-doors)
 - [overpressure-smoke](https://github.com/WaifuLiller/overpressure-smoke)
-
----
-
-Published from the mods' working repo (cbf6663).
