@@ -41,7 +41,7 @@
 
 static float sqrt_nr(float x) { return x > 0 ? sqrtf(x) : 0; }
 
-DK2ML_PLUGIN_MANIFEST(DK2ML_API_VERSION, "OVERPRESSURE Drag", "0.29.0", "Liller", "", 114);   /* last: the game version it was made for (0.12.5: was misused as a build number) */
+DK2ML_PLUGIN_MANIFEST(DK2ML_API_VERSION, "OVERPRESSURE Drag", "0.29.2", "Liller", "", 115);   /* last: the game version it was made for (0.12.5: was misused as a build number) */
 
 #ifndef OPFX_DEBUG_KEYS
 #define OPFX_DEBUG_KEYS 0
@@ -78,23 +78,23 @@ static bool g_pistolDrag = true;    /* the dragger switches to their sidearm, an
 static float g_faceSign = 1.0f;   /* +1: the body's forward points at the dragger, -1: away */
 
 typedef void (*SetForwardFn)(void* self, const float* fwd);
-typedef void (*SetTransformQFn)(void* self, const float* origin, const float* quat);
-static SetForwardFn g_setForward; static SetTransformQFn g_setTransform;
+static SetForwardFn g_setForward;
 typedef void (*QuatToM3Fn)(const float* quat, float* m3);
 typedef void (*SetTransformRawFn)(void* self, const float* origin, const float* m3, float scale);
 typedef void (*EntityFn)(void* self);
 typedef void (*EntityIntFn)(void* self, int arg);
-static QuatToM3Fn g_quatToM3; static SetTransformRawFn g_setTransformRaw; static EntityFn g_updColXform;
+static QuatToM3Fn g_quatToM3; static SetTransformRawFn g_setTransformRaw;
 /* The game runs FieldOfView_Server::Update (line-of-sight raycasts) on its own thread, started at the end of each server
  * update and not waited for until the next one, so it reads the physics scene while the rest of the frame runs. A
  * physics shape moved in that time (UpdateCollisionEntityTransform) can corrupt the scene query tree under it: a crash
  * in PhysX's IncrementalAABBPrunerCore::updateMapping on the FOV thread. Every shape move here takes this lock, which
  * the FOV thread holds while it works. */
 #include "../shared/opfx_fovlock.h"   /* one lock for every OVERPRESSURE plugin: see there */
+#include "../shared/opfx_colxform.h"  /* 0.29.1: UpdateCollisionEntityTransform, which game version 115 no longer has */
 static volatile LONG g_fovIn;   /* 0.24.8: the line-of-sight thread is inside FieldOfView_Server::Update */
 static int fov_lock_pre(DK2ML_Regs* r, void* u) { (void)r; (void)u; opfx_fov_acquire(); InterlockedExchange(&g_fovIn, 1); return DK2ML_CALL_ORIGINAL; }
 static void fov_lock_post(DK2ML_Regs* r, void* u) { (void)r; (void)u; InterlockedExchange(&g_fovIn, 0); opfx_fov_release(); }
-static void upd_col_xform(void* e) { if (!g_updColXform) return; opfx_fov_acquire(); g_updColXform(e); opfx_fov_release(); }
+static void upd_col_xform(void* e) { opfx_fov_acquire(); opfx_col_xform(e); opfx_fov_release(); }
 static void fov_lock_hook(const DK2ML_API* a)
 {
     void* fu = a->ResolveSymbol("FieldOfView_Server::Update");
@@ -127,9 +127,11 @@ struct OnServer {
  * the server and this thread doesn't hold it already: in the server's frame it costs nothing (the thread is waiting),
  * anywhere else it waits for the thread. One that had to wait is logged with where it was called from: something
  * this doesn't cover yet. SetEntityFlags, inlined in Die and others, can't be hooked: those come through OnServer. */
-enum { CG_CREATE, CG_DESTROY, CG_ADDSHAPE, CG_XFORM, CG_COLDATA, CG_FLAGS, CG_N };
-static const char* const c_cgName[CG_N] = { "CollisionWorld::CreateEntity", "CollisionWorld::DestroyEntity", "CollisionWorld::AddEntityShape",
-    "Entity_Common::UpdateCollisionEntityTransform", "Entity_Common::UpdateCollisionData", "Entity_Common::UpdateFlags" };
+/* 0.29.1: game version 115 makes an entity's collision inside UpdateCollisionData, moves it inside SetTransform and changes
+ * its flags inside SetCollisionFlags (CreateEntity, UpdateCollisionEntityTransform and UpdateFlags are gone) */
+enum { CG_DESTROY, CG_ADDSHAPE, CG_XFORM, CG_COLDATA, CG_FLAGS, CG_N };
+static const char* const c_cgName[CG_N] = { "CollisionWorld::DestroyEntity", "CollisionWorld::AddEntityShape",
+    "?SetTransform@Entity_Common@@QEAAXAEBVVector3@@AEBVMatrix3@@M@Z", "Entity_Common::UpdateCollisionData", "Entity_Common::SetCollisionFlags" };
 static int32_t o_cgCol = -1; static const DK2ML_API* g_cgApi;
 static bool cg_server(int k, const DK2ML_Regs* r)
 {
@@ -161,10 +163,9 @@ static void cg_post(DK2ML_Regs* r, void* u) { (void)u; if (r->scratch[0]) opfx_f
 static void cg_hook(const DK2ML_API* a)
 {
     g_cgApi = a; o_cgCol = a->GetFieldOffset("GameCommon", "m_pCollisionWorld");
-    static const char* const alt[CG_N] = { NULL, NULL, NULL, "?UpdateCollisionEntityTransform@Entity_Common@@AEAAXXZ", NULL, NULL };
     int ok = 0;
     for (int k = 0; k < CG_N; k++) {
-        void* f = a->ResolveSymbol(c_cgName[k]); if (!f && alt[k]) f = a->ResolveSymbol(alt[k]);
+        void* f = a->ResolveSymbol(c_cgName[k]);
         if (f && a->CreateSafeHook(f, cg_pre, cg_post, (void*)(intptr_t)k) == DK2ML_OK && a->EnableHook(f) == DK2ML_OK) ok++;
         else a->Log("line-of-sight guard: %s not hooked", c_cgName[k]);
     }
@@ -180,7 +181,15 @@ static unsigned char *g_serverList, *g_clientList; static void** g_selected;
 static int32_t o_hiddenFow = -1;   /* Entity_Client::m_bHiddenInFOW */
 static int32_t o_deathRot = -1, o_srcRot = -1, o_dstRot = -1, o_fwdLag = -1, o_look = -1, o_aim = -1, o_head = -1;
 static int32_t o_fwd = -1;   /* 0.25.0: Entity_Common::m_forward */
-static bool g_v114;   /* 0.25.0 (code check 9): the game build the hand-measured parts were read on */
+/* 0.29.1: the two virtual slots Drag calls through, each used only if Human_Server's table holds the function it was read
+ * as there (was: only on game version 114, 0.25.0 code check 9), so a game update that moves neither costs nothing */
+static bool g_eyeSlot, g_typeSlot;
+static void slots_check(const DK2ML_API* a)
+{
+    void** vt = (void**)a->ResolveSymbol("??_7Human_Server@@6B@"); if (!vt) return;
+    void* ey = a->ResolveSymbol("?GetEyeParams@Human_Server@@UEBAXAEAVVector3@@0AEAUsFOV_Template@@@Z"), * ty = a->ResolveSymbol("?GetType@Human_Server@@UEBAPEBVEntityType@@XZ");
+    g_eyeSlot = ey && vt[0x88 / 8] == ey; g_typeSlot = ty && vt[1] == ty;
+}
 static void menu_reset(void);   /* 0.25.0: below, with the menu */
 static int32_t o_id = -1, o_health = -1, o_origin = -1, o_quat = -1, o_name = -1, o_type = -1, o_moveMod = -1, o_srcOrigin = -1, o_dstOrigin = -1;
 
@@ -251,6 +260,31 @@ static void queue_equip(unsigned char* s, int slot)
     if (!g_queueCmd || !g_procEquip || g_cmdEquip < 0 || slot < 0 || !inv_slot(s, slot)) return;
     unsigned char* c = g_queueCmd(s, g_cmdEquip, g_procEquip, NULL);
     if (c) *(int*)(c + 0x58) = slot;
+}
+/* 0.29.2: someone downed in the middle of an order (a grenade throw, a door, a charge) got up stuck. Such an order holds
+ * them still (MOVEFLAG_STAND) and their view (the two LOCK flags), and a command queued behind it lets go again; but
+ * Human_Server::Die empties the queue and leaves the flags, and the item in hand stays where it was in its use, so a
+ * revived operator first finished the throw and then never moved. Called as they come back: the flags go as
+ * ProcessCmdMovementToggle and ProcessCmdViewToggle clear them, the use is called off (nothing is spent: a grenade is
+ * only counted as it leaves the hand) and a weapon is drawn again. */
+static uint32_t g_mfStand, g_mfView, g_mfAim; static int32_t o_lookOwner = -1, o_eqState = -1, o_eqNext = -1, o_eqTimer = -1, o_eqDur = -1;
+static int g_eqReady = -1, g_slotPrimary = -1;
+static void revive_unlock(unsigned char* h)
+{
+    if (o_moveFlags < 0 || !g_mfStand) return;
+    uint32_t* mf = (uint32_t*)(h + o_moveFlags), was = *mf;
+    *mf &= ~(g_mfStand | g_mfAim);
+    if (o_lookOwner >= 0 && *(uint32_t*)(h + o_lookOwner) == 0) *mf &= ~g_mfView;   /* someone else's hold on the view stays, as in the game */
+    unsigned char* it = o_equipped >= 0 ? *(unsigned char**)(h + o_equipped) : NULL; int st = -1;
+    if (it && g_eqReady >= 0 && o_eqState >= 0 && o_eqNext >= 0 && o_eqTimer >= 0 && o_eqDur >= 0) {
+        st = *(int*)(it + o_eqState);
+        if (st != g_eqReady) { *(int*)(it + o_eqState) = *(int*)(it + o_eqNext) = g_eqReady; *(int*)(it + o_eqTimer) = *(int*)(it + o_eqDur) = 0; }
+        int slot = equipped_slot(h);
+        if (((was & g_mfStand) || st != g_eqReady) && g_slotPrimary >= 0 && slot != g_slotPrimary && slot != g_slotSecondary) {
+            OnServer sv; queue_equip(h, inv_slot(h, g_slotPrimary) ? g_slotPrimary : g_slotSecondary);
+        }
+    }
+    LOGV("revive: %s free to move (move flags 0x%X -> 0x%X, item in hand was in state %d)", name_of(h), was, *mf, st);
 }
 static bool is_crouched(unsigned char* s) { return o_moveFlags >= 0 && (*(uint32_t*)(s + o_moveFlags) & g_crouchFlag) != 0; }
 /* on the grab: crouch, sidearm out (remembering what to give back) */
@@ -513,6 +547,11 @@ static int look_pre(DK2ML_Regs* r, void* u)
     return DK2ML_CALL_ORIGINAL;
 }
 
+/* 0.29.1: UpdateAimLookDirections is part of Human_Server::Update since game version 115; the call right before it there is
+ * UpdateOrientationOnWaypoints(this), so this runs as that ends: the same moment */
+static int orient_pre(DK2ML_Regs* r, void* u) { (void)u; r->scratch[0] = r->rcx; return DK2ML_CALL_ORIGINAL; }
+static void orient_post(DK2ML_Regs* r, void* u) { DK2ML_Regs q = *r; q.rcx = r->scratch[0]; look_pre(&q, u); }
+
 /* Human_Client::GetAnimsFromState(this, const sHumanState&, sBodyAnims& out) picks a body's animations when its state
  * changes; for health -10000 it writes "incapacitated_fall" into out (name at +0 and at +0x44, start times at +0x40 and
  * +0x84). It is picked again whenever the state comes over afresh: after a drag, and (0.11.1) each time a downed enemy
@@ -571,6 +610,7 @@ static void take_damage_post(DK2ML_Regs* r, void* u)
             uint32_t id = *(uint32_t*)(h + o_id);
             for (int i = 0; i < nDragged; i++) if (dragged[i] == id) { dragged[i] = dragged[--nDragged]; break; }
             forget_fall(id);
+            revive_unlock(h);
             LOGV("%s revived (health %.0f)", name_of(h), hp);
         }
         else if (hp != INCAP_HP) LOGV("%s died (health %.0f)", name_of(h), hp);
@@ -622,7 +662,7 @@ static void proj_filter_init()
         "?FilterOutBallisticCollisions@Ballistics@@YA?AW4eColFilterResponse@@PEBVEntity_Common@@IPEAX@Z",
         "Ballistics::FilterOutProjectileCollisions_Preview" };
     int n = 0;
-    if (g_v114 && g_humanTypePtr && g_filtSkip >= 0 && o_health >= 0)   /* 0.25.0 (code check 9): a virtual slot (vt[1]) */
+    if (g_typeSlot && g_humanTypePtr && g_filtSkip >= 0 && o_health >= 0)   /* 0.25.0 (code check 9): a virtual slot (vt[1]) */
         for (int i = 0; i < 3; i++) { void* f = api->ResolveSymbol(names[i]);
             if (f && api->CreateSafeHook(f, proj_filter_pre, NULL, NULL) == DK2ML_OK && api->EnableHook(f) == DK2ML_OK) n++; }
     api->Log("downed bodies let grenades through: %d of 3 projectile filters hooked (skip = %lld)", n, (long long)g_filtSkip);
@@ -1201,7 +1241,8 @@ static bool menu_textures(void)
 {
     if (g_dragDef.normalTex) return true;
     typedef uint32_t (*LoadTexFn)(void* self, const char* name, bool srgb);
-    LoadTexFn load = (LoadTexFn)((*(void***)g_texMan)[3]);
+    LoadTexFn load = (LoadTexFn)api->ResolveSymbol("?Load@TextureManagerImpl@@UEAAIPEBD_N@Z");   /* 0.29.1: by name (was slot 3) */
+    if (!load) return false;
     const char* w = "data/textures/gui_ingame/waypoints/";
     char p[128];
     /* 0.16.2: Drag has an icon of its own (made for us by a community member, tools/overpressure_drag/icons). 0.17: it's in
@@ -1225,7 +1266,8 @@ static bool menu_textures(void)
 /* 0.25.0 (code check 3, 16): a new menu clears what the last one left (GameGUI::OpenWaypointMenu runs one builder; a
  * menu from a builder we don't add to, such as OpenWaypointMenu_AICommands, then has no Drag or Drop in it). The
  * 0.24.10-11 move of the option under the portrait (switched off in 0.24.12) is gone. */
-static void menu_reset(void) { g_menuHasDrag = g_menuHasDrop = false; g_menuWP = NULL; }
+static bool g_menuBuilt;   /* a builder we hook ran for the menu being opened */
+static void menu_reset(void) { g_menuHasDrag = g_menuHasDrop = g_menuBuilt = false; g_menuWP = NULL; }
 static int open_menu_pre(DK2ML_Regs* r, void* u) { (void)r; (void)u; menu_reset(); return DK2ML_CALL_ORIGINAL; }
 static void menu_add(void* tmpl, unsigned char* wp, void** opts, int* num)
 {
@@ -1270,9 +1312,20 @@ static int builder_pre(DK2ML_Regs* r, void* u)
     r->scratch[2] = (uint64_t)arg_n(r, code >> 4); r->scratch[3] = (uint64_t)arg_n(r, code & 15);
     return DK2ML_CALL_ORIGINAL;
 }
-static void builder_post(DK2ML_Regs* r, void* u)
+/* 0.29.1: game version 115 has the window's and the interactible's builders only inside OpenWaypointMenu. After any builder,
+ * on an operator's menu, it calls FillUtilityOptions(waypoint, target, int, bool, template, options[1], &num[1]): its inner
+ * ring's options and their count are the first of two in the same arrays (options[2][16], num[2]), so one ahead of those */
+static int utility_pre(DK2ML_Regs* r, void* u)
 {
     (void)u;
+    if (g_menuBuilt || !r->stack) return DK2ML_CALL_ORIGINAL;
+    void** opts1 = (void**)r->stack[6]; int* num1 = (int*)r->stack[7];
+    if (opts1 && num1) menu_add((void*)r->stack[5], (unsigned char*)r->rcx, opts1 - 16, num1 - 1);
+    return DK2ML_CALL_ORIGINAL;
+}
+static void builder_post(DK2ML_Regs* r, void* u)
+{
+    (void)u; g_menuBuilt = true;
     menu_add((void*)r->scratch[0], (unsigned char*)r->scratch[1], (void**)r->scratch[2], (int*)r->scratch[3]);
 }
 /* ActionWP_Client::OnChangeAction(wp, action, inventory, target) */
@@ -1351,7 +1404,7 @@ static void menu_init(void)
     g_getOwner = (GetOwnerFn)api->ResolveSymbol("ActionWP_Client::GetOwner");
     /* 0.25.0 (code check 9): the option maker is CreateWaypointUIButton, by its PDB name (it was "0x870 before
      * OpenWaypointMenu_Door" and a common prologue); called with our own arguments and its texture loader is a virtual
-     * slot, so only on the build it was read on (1.14) and when its first 64 bytes are those read there */
+     * slot, so only when its first 64 bytes are those read */
     {
         unsigned char* mk = (unsigned char*)api->ResolveSymbol("CreateWaypointUIButton");
         uint32_t hsh = 0x811C9DC5u; if (mk) for (int i = 0; i < 64; i++) { hsh ^= mk[i]; hsh *= 0x01000193u; }
@@ -1361,8 +1414,9 @@ static void menu_init(void)
          * calls it (through that mod's hook) */
         uint32_t tail = 0x811C9DC5u; if (mk) for (int i = 21; i < 64; i++) { tail ^= mk[i]; tail *= 0x01000193u; }
         bool hooked = mk && (mk[0] == 0xE9 || mk[0] == 0xE8 || (mk[0] == 0xFF && mk[1] == 0x25) || ((mk[0] == 0x48 || mk[0] == 0x49) && (mk[1] == 0xB8 || mk[1] == 0xBB)));
-        if (mk && g_v114 && hsh == 0x9946DA13u) g_makeOption = (MakeOptionFn)mk;
-        else if (mk && g_v114 && hooked && tail == 0xC3D8155Au) {
+        /* 0.29.1: read again on game version 115 (the same arguments and option record; only its registers differ) */
+        if (mk && hsh == 0x756012CBu) g_makeOption = (MakeOptionFn)mk;
+        else if (mk && hooked && tail == 0x1E096415u) {
             g_makeOption = (MakeOptionFn)mk;
             api->Log("menu: the game's option maker is hooked by another mod (it starts %02X %02X); the rest of it is the one Drag was made for: Drag option on", mk[0], mk[1]);
         }
@@ -1390,9 +1444,12 @@ static void menu_init(void)
     strcpy_s(g_dropDef.ttip, "Drop: let go of the body here");
     strcpy_s(g_dropDef.ttipEmpty, g_dropDef.ttip); strcpy_s(g_dropDef.ttipDisabled, g_dropDef.ttip);
     struct { const char* name; int code; } builders[] = {
-        {"OpenWaypointMenu_Door", (5 << 4) | 6}, {"OpenWaypointMenu_Human", (4 << 4) | 5}, {"OpenWaypointMenu_Window", (4 << 4) | 5},
-        {"OpenWaypointMenu_Player", (3 << 4) | 4}, {"OpenWaypointMenu_Interactible", (3 << 4) | 4}};
+        {"OpenWaypointMenu_Door", (5 << 4) | 6}, {"OpenWaypointMenu_Human", (4 << 4) | 5}, {"OpenWaypointMenu_Player", (3 << 4) | 4}};
     int hooked = 0;
+    void* fu = api->ResolveSymbol("FillUtilityOptions");
+    /* its arguments were read on game version 115: only there */
+    if (api->GetGameVersion() != 115 || !fu || api->CreateSafeHook(fu, utility_pre, NULL, NULL) != DK2ML_OK || api->EnableHook(fu) != DK2ML_OK)
+        api->Log("menu: no Drag option at windows and things to pick up (FillUtilityOptions %p)", fu);
     for (auto& b : builders) {
         void* f = api->ResolveSymbol(b.name);
         if (f && api->CreateSafeHook(f, builder_pre, builder_post, (void*)(intptr_t)b.code) == DK2ML_OK && api->EnableHook(f) == DK2ML_OK) hooked++;
@@ -1644,9 +1701,8 @@ static bool body_seen(unsigned char* e)
     return seen;
 }
 /* 0.24.9: the sight test for the hidden bodies, on the main thread at the end of the server's update */
-static void hidden_sight_post(DK2ML_Regs* r, void* u)
+static void hidden_sight(void)
 {
-    (void)r; (void)u;
     if (!nHidden || o_eyes < 0 || !g_los) return;
     OnServer sv(false);   /* it is the server already here; to be sure */
     opfx_fov_acquire();   /* the list; the line-of-sight thread is waiting, so it's free */
@@ -1659,6 +1715,10 @@ static void hidden_sight_post(DK2ML_Regs* r, void* u)
     }
     opfx_fov_release();
 }
+/* 0.29.1: GameServer::UpdateGame is part of GameServer::Update since game version 115; the last thing it did there is
+ * EvaluateWinLoseConditions (called nowhere else), so this runs as that starts: every entity has been updated, and the
+ * line-of-sight thread still waits */
+static int hidden_sight_pre(DK2ML_Regs* r, void* u) { (void)r; (void)u; hidden_sight(); return DK2ML_CALL_ORIGINAL; }
 static void fov_post(DK2ML_Regs* r, void* u)
 {
     (void)r; (void)u;
@@ -2208,8 +2268,9 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* a, const DK2ML_PluginInfo* in
     if (!opfx_claim(a, "liller.overpressure.part.drag")) return 0;   /* one copy: this mod or OVERPRESSURE AIO */
     g_realApi = a; g_apiCopy = *a; g_apiCopy.EnableHook = hook_enable;
     api = &g_apiCopy;
-    g_v114 = api->GetGameVersion && api->GetGameVersion() == 114;   /* 0.25.0 (code check 9) */
-    if (!g_v114) api->Log("game %u, not the 1.14 it was measured on: the ring menu, the downed bodies' fog and rescues, and the grenade filters are off", api->GetGameVersion ? api->GetGameVersion() : 0);
+    slots_check(api);
+    if (!g_eyeSlot) api->Log("a soldier's eyes aren't where Drag knows them in this game build: the downed bodies' fog and rescues are off");
+    if (!g_typeSlot) api->Log("an entity's type isn't where Drag knows it in this game build: downed bodies stop grenades");
     o_fwd = api->GetFieldOffset("Entity_Common", "m_forward");   /* 0.25.0: was m_origin + 36 */
     api->Subscribe(DK2ML_EVENT_PLUGINS_LOADED, on_plugins_loaded, NULL);
     if (info && info->modDir) wcsncpy_s(g_modDir, info->modDir, _TRUNCATE);   /* 0.17 */
@@ -2218,17 +2279,16 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* a, const DK2ML_PluginInfo* in
     g_clientList = (unsigned char*)api->ResolveSymbol("Human_Client::typeList");
     g_selected = (void**)api->ResolveSymbol("Human_Client::s_pSelected");
     g_setForward = (SetForwardFn)api->ResolveSymbol("Entity_Common::SetForward");
-    g_setTransform = (SetTransformQFn)api->ResolveSymbol("?SetTransform@Entity_Common@@QEAAXAEBVVector3@@AEBVQuat@@@Z");
     g_quatToM3 = (QuatToM3Fn)api->ResolveSymbol("?GetAsMatrix@Quat@@QEBAXAEAVMatrix3@@@Z");
     g_setTransformRaw = (SetTransformRawFn)api->ResolveSymbol("?SetTransformRaw@Entity_Common@@AEAAXAEBVVector3@@AEBVMatrix3@@M@Z");
-    g_updColXform = (EntityFn)api->ResolveSymbol("?UpdateCollisionEntityTransform@Entity_Common@@AEAAXXZ");
+    if (!opfx_colx_init(api)) api->Log("a dragged body's physics shape can't be moved in this game build: shots and grenades find it where it fell");
     g_updFOV = (EntityIntFn)api->ResolveSymbol("?UpdateFOVData@Entity_Common@@UEAAXW4eFOVUpdate@1@@Z");
     g_updPath = (EntityIntFn)api->ResolveSymbol("?UpdatePathfindingData@Entity_Common@@IEAAXH@Z");
     { int64_t v = -1; if (api->GetEnumValue("Entity_Common::eFOVUpdate", "FOV_REMOVE", &v) == DK2ML_OK) g_fovRemove = (int)v; }
     o_scale = api->GetFieldOffset("Entity_Common", "m_scale");
     if (api->GetTypeSize("Matrix3") > 64) g_quatToM3 = NULL;
-    LOGV("transform: raw %p quat %p collision %p, unblock fov %p (remove = %d) path %p", (void*)g_setTransformRaw, (void*)g_quatToM3,
-             (void*)g_updColXform, (void*)g_updFOV, g_fovRemove, (void*)g_updPath);
+    LOGV("transform: raw %p quat %p shapes %d, unblock fov %p (remove = %d) path %p", (void*)g_setTransformRaw, (void*)g_quatToM3,
+             (int)s_colx.ok, (void*)g_updFOV, g_fovRemove, (void*)g_updPath);
     o_id = api->GetFieldOffset("Entity_Common", "m_id"); o_health = api->GetFieldOffset("Entity_Common", "m_health");
     o_origin = api->GetFieldOffset("Entity_Common", "m_origin"); o_quat = api->GetFieldOffset("Entity_Common", "m_quatRotation");
     o_name = api->GetFieldOffset("Entity_Common", "m_szName"); o_type = api->GetFieldOffset("Human_Server", "m_humanType");
@@ -2244,7 +2304,7 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* a, const DK2ML_PluginInfo* in
     o_moveMod = mob >= 0 && mm >= 0 ? mob + mm : -1;
     if (!g_serverList || !g_clientList || !g_selected || !g_quatToM3 || !g_setTransformRaw || o_scale < 0 || o_id < 0 || o_health < 0 || o_origin < 0 || o_fwd < 0 || o_quat < 0 || o_name < 0) {   /* 0.25.0 (code check 15): SetForward, SetTransform unused */
         api->Log("disabled: missing lists %p %p sel %p, functions %p %p, fields %d %d %d %d %d", (void*)g_serverList, (void*)g_clientList,
-                 (void*)g_selected, (void*)g_setForward, (void*)g_setTransform, o_id, o_health, o_origin, o_quat, o_name);
+                 (void*)g_selected, (void*)g_setForward, (void*)g_setTransformRaw, o_id, o_health, o_origin, o_quat, o_name);
         return 1;
     }
     if (o_moveMod < 0) api->Log("move speed modifier not found: draggers keep full speed");
@@ -2254,9 +2314,9 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* a, const DK2ML_PluginInfo* in
     void* ga = api->ResolveSymbol("Human_Client::GetAnimsFromState");
     if (!ga || api->CreateSafeHook(ga, anims_pre, anims_post, NULL) != DK2ML_OK || api->EnableHook(ga) != DK2ML_OK)
         api->Log("GetAnimsFromState not hooked: dragged bodies may replay their fall");
-    void* ul = api->ResolveSymbol("Human_Server::UpdateAimLookDirections");
-    if (!ul || api->CreateSafeHook(ul, look_pre, NULL, NULL) != DK2ML_OK || api->EnableHook(ul) != DK2ML_OK)
-        api->Log("UpdateAimLookDirections not hooked: draggers won't look at the body");
+    void* uo = api->ResolveSymbol("?UpdateOrientationOnWaypoints@Human_Server@@AEAAXXZ");
+    if (!uo || api->CreateSafeHook(uo, orient_pre, orient_post, NULL) != DK2ML_OK || api->EnableHook(uo) != DK2ML_OK)
+        api->Log("the aim update not hooked: draggers won't look at the body");
     {   /* the dragger's stance and weapon (dragger_ready / dragger_done) */
         int64_t v;
         g_cmdCrouch = (CrouchFn)api->ResolveSymbol("Human_Server::CmdQueueCrouch");
@@ -2271,6 +2331,18 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* a, const DK2ML_PluginInfo* in
         int32_t ie = api->GetFieldOffset("Inventory_Server", "m_equipment");
         o_inv = o_inv >= 0 && ie >= 0 ? o_inv + ie : -1;
         o_equipped = api->GetFieldOffset("Human_Server", "m_pEquippedItem");
+        {   /* revive_unlock */
+            int64_t a, b, c;
+            if (api->GetEnumValue("Human_Server::eMoveFlags", "MOVEFLAG_STAND", &a) == DK2ML_OK && api->GetEnumValue("Human_Server::eMoveFlags", "MOVEFLAG_LOCK_VIEW_DIR", &b) == DK2ML_OK &&
+                api->GetEnumValue("Human_Server::eMoveFlags", "MOVEFLAG_LOCK_AIM_DIR", &c) == DK2ML_OK) { g_mfStand = (uint32_t)a; g_mfView = (uint32_t)b; g_mfAim = (uint32_t)c; }
+            if (api->GetEnumValue("eEquipmentState", "EQUIPMENT_STATE_EQUIPPED", &v) == DK2ML_OK) g_eqReady = (int)v;
+            if (api->GetEnumValue("Inventory::eType", "PRIMARY_WEAPON", &v) == DK2ML_OK) g_slotPrimary = (int)v;
+            o_lookOwner = api->GetFieldOffset("Human_Server", "m_lookLockOwner");
+            o_eqState = api->GetFieldOffset("Equipment", "m_state"); o_eqNext = api->GetFieldOffset("Equipment", "m_stateNext");
+            o_eqTimer = api->GetFieldOffset("Equipment", "m_stateTimer"); o_eqDur = api->GetFieldOffset("Equipment", "m_stateDuration");
+            if (o_moveFlags < 0 || !g_mfStand) api->Log("someone downed in the middle of an order may be stuck after a revive (move flags not found)");
+            LOGV("revive: flags 0x%X 0x%X 0x%X, view owner %d, item state %d %d %d %d (ready %d), primary %d", g_mfStand, g_mfView, g_mfAim, o_lookOwner, o_eqState, o_eqNext, o_eqTimer, o_eqDur, g_eqReady, g_slotPrimary);
+        }
         o_inView = api->GetFieldOffset("Human_Server", "m_entitiesInView");
         o_surr = api->GetFieldOffset("Human_Server", "m_isSurrendered"); o_arrest = api->GetFieldOffset("Human_Server", "m_isArrested");
         LOGV("dragger: crouch %p (flag 0x%X, moveFlags %d), equip %p/%p cmd %d slot %d (inventory %d, equipped %d), in view %d, badguy %d",
@@ -2297,13 +2369,13 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* a, const DK2ML_PluginInfo* in
         fov_lock_hook(api);   /* first: its pre runs before, and its post after, fov_post below (whose line-of-sight tests it covers too) */
         cg_hook(api);   /* 0.24.8 */
         void* fu = api->ResolveSymbol("FieldOfView_Server::Update");
-        bool fogOK = g_v114 && o_fog >= 0 && o_eyes >= 0 && g_los && fu && api->CreateSafeHook(fu, NULL, fov_post, NULL) == DK2ML_OK && api->EnableHook(fu) == DK2ML_OK;   /* 0.25.0: the sight test reads a virtual slot (GetFov, 0x88) */
+        bool fogOK = g_eyeSlot && o_fog >= 0 && o_eyes >= 0 && g_los && fu && api->CreateSafeHook(fu, NULL, fov_post, NULL) == DK2ML_OK && api->EnableHook(fu) == DK2ML_OK;   /* 0.25.0: the sight test reads a virtual slot (GetFov, 0x88) */
         if (!fogOK) { api->Log("downed enemies show through the fog (fog %d eyes %d los %p update %p)", o_fog, o_eyes, (void*)g_los, fu); o_fog = -1; }
         else api->Log("downed enemies stay hidden in the fog (FOG_FULL = %d)", g_fogFull);
         if (o_fog >= 0) {   /* 0.24.9: the sight test, in the server's update */
-            void* ug = api->ResolveSymbol("GameServer::UpdateGame");
-            if (!ug || api->CreateSafeHook(ug, NULL, hidden_sight_post, NULL) != DK2ML_OK || api->EnableHook(ug) != DK2ML_OK)
-                api->Log("downed enemies stay hidden even when seen (GameServer::UpdateGame %p not hooked)", ug);
+            void* ew = api->ResolveSymbol("?EvaluateWinLoseConditions@GameServer@@AEAAXXZ");
+            if (!ew || api->CreateSafeHook(ew, hidden_sight_pre, NULL, NULL) != DK2ML_OK || api->EnableHook(ew) != DK2ML_OK)
+                api->Log("downed enemies stay hidden even when seen (the end of the server's update not hooked: %p)", ew);
         }
         if (!ed || api->CreateSafeHook(ed, entity_damage_pre, entity_damage_post, NULL) != DK2ML_OK || api->EnableHook(ed) != DK2ML_OK) api->Log("Entity_Server::TakeDamage not hooked: enemies always die");
         else g_downOK = true;
@@ -2315,7 +2387,7 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* a, const DK2ML_PluginInfo* in
         int32_t mv = api->GetFieldOffset("AI::BrainNPC", "m_movement"), ow = api->GetFieldOffset("AI::Brain", "m_pOwner"), bt = api->GetFieldOffset("AI::Brain", "m_eBrainType");
         void* th = api->ResolveSymbol("AI::BrainNPC::Think");
         bool layout = (mv < 0 || mv == BRAIN_MOVEMENT) && (ow < 0 || ow == BRAIN_OWNER) && (bt < 0 || bt == BRAIN_TYPE);
-        if (!g_v114 || !g_gotoSet || !g_gotoUpdate || !g_gotoStop || o_brain < 0 || !th || !layout ||   /* 0.25.0: covered / spotted read GetFov's slot */
+        if (!g_eyeSlot || !g_gotoSet || !g_gotoUpdate || !g_gotoStop || o_brain < 0 || !th || !layout ||   /* 0.25.0: covered / spotted read GetFov's slot */
             api->CreateSafeHook(th, think_pre, NULL, NULL) != DK2ML_OK || api->EnableHook(th) != DK2ML_OK) {
             api->Log("enemy rescue off (goto %p %p %p, brain %d, think %p, layout %d %d %d)", (void*)g_gotoSet, (void*)g_gotoUpdate, (void*)g_gotoStop, o_brain, th, mv, ow, bt);
         }
