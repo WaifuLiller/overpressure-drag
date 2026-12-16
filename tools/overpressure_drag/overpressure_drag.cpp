@@ -41,7 +41,7 @@
 
 static float sqrt_nr(float x) { return x > 0 ? sqrtf(x) : 0; }
 
-DK2ML_PLUGIN_MANIFEST(DK2ML_API_VERSION, "OVERPRESSURE Drag", "0.29.2", "Liller", "", 115);   /* last: the game version it was made for (0.12.5: was misused as a build number) */
+DK2ML_PLUGIN_MANIFEST(DK2ML_API_VERSION, "OVERPRESSURE Drag", "0.29.7", "Liller", "", 115);   /* last: the game version it was made for (0.12.5: was misused as a build number) */
 
 #ifndef OPFX_DEBUG_KEYS
 #define OPFX_DEBUG_KEYS 0
@@ -269,22 +269,69 @@ static void queue_equip(unsigned char* s, int slot)
  * only counted as it leaves the hand) and a weapon is drawn again. */
 static uint32_t g_mfStand, g_mfView, g_mfAim; static int32_t o_lookOwner = -1, o_eqState = -1, o_eqNext = -1, o_eqTimer = -1, o_eqDur = -1;
 static int g_eqReady = -1, g_slotPrimary = -1;
+/* 0.29.3 (a player: someone revived got up with no weapon in hand): an order that takes the weapon away (a grenade, a
+ * charge) gives it back with a command queued behind it, which Die empties too. Downed with the grenade just thrown, or
+ * out but not thrown yet, the item in hand is at rest and nothing above saw it. An operator with anything but a weapon in
+ * hand draws one now; with nothing in hand too, unless they held nothing by choice as they went down (no order going:
+ * a weapon kept holstered). */
+static int32_t o_cmdHead = -1, o_cmdTail = -1;
+static uint32_t g_unarmed[32]; static int nUnarmed;
+static void unarmed_note(unsigned char* h)   /* each hit on someone standing, before it lands */
+{
+    if (o_equipped < 0 || o_cmdHead < 0 || o_cmdTail < 0) return;
+    uint32_t id = *(uint32_t*)(h + o_id); int at = -1; for (int i = 0; i < nUnarmed; i++) if (g_unarmed[i] == id) at = i;
+    bool choice = !*(void**)(h + o_equipped) && *(int32_t*)(h + o_cmdHead) == *(int32_t*)(h + o_cmdTail);
+    if (choice && at < 0 && nUnarmed < 32) g_unarmed[nUnarmed++] = id;
+    else if (!choice && at >= 0) g_unarmed[at] = g_unarmed[--nUnarmed];
+}
+static bool unarmed_by_choice(uint32_t id) { if (o_cmdHead < 0 || o_cmdTail < 0) return true; for (int i = 0; i < nUnarmed; i++) if (g_unarmed[i] == id) return true; return false; }
+/* 0.29.4: the same with what only a queued command ends. A stun or a fire is over once ProcessCmdStatusEffects sets its
+ * time back to -1 (the game tests for -1, not the clock), so someone downed while stunned or burning got up stunned or
+ * burning for good. An operator an order had kneeling (a reload, a launcher, a drag) stayed crouched; they get up standing. */
+static int32_t o_stunned = -1, o_burning = -1;
+/* 0.29.7: no movement order outlives a fall: an operator's server copy is emptied of them as they go down and again as they
+ * get up, and the client's copy is too (client_orders_clear). Human_Server::Die empties the route, but tells the client
+ * only if there was one: with the route already walked the client kept its points, the first order after a revive was
+ * sent as an addition to them, and the server filled in the ones it didn't have with zeros (the middle of the map). */
+typedef void (*HumanFn)(void* h);
+static HumanFn g_delActWPs, g_sendWPs;
+static int32_t o_sRoute = -1, o_sBranch = -1, o_sBranchIdx = -1, o_wPts = -1, o_wPar = -1, o_wIdx = -1, o_wWait = -1, o_wLoop = -1;
+static void waypoints_empty(unsigned char* w)   /* List<T>: capacity, data at +8, count at +16 */
+{
+    *(int32_t*)(w + o_wPts + 16) = 0; *(int32_t*)(w + o_wPar + 16) = 0;
+    *(int32_t*)(w + o_wIdx) = 0; *(int32_t*)(w + o_wWait) = 0; *(bool*)(w + o_wLoop) = false;
+}
+static void server_orders_clear(unsigned char* h)
+{
+    if (!g_sendWPs || o_type < 0 || *(int*)(h + o_type) != 0) return;   /* operators: an enemy's route is the AI's */
+    OnServer sv;
+    int pts = *(int32_t*)(h + o_sRoute + o_wPts + 16);
+    g_delActWPs(h);
+    waypoints_empty(h + o_sRoute); waypoints_empty(h + o_sBranch); *(int32_t*)(h + o_sBranchIdx) = -1;   /* -1: no branch, as the game makes them */
+    g_sendWPs(h);   /* always */
+    LOGV("orders: %s's cleared (%d route points)", name_of(h), pts);
+}
 static void revive_unlock(unsigned char* h)
 {
+    server_orders_clear(h);
     if (o_moveFlags < 0 || !g_mfStand) return;
     uint32_t* mf = (uint32_t*)(h + o_moveFlags), was = *mf;
     *mf &= ~(g_mfStand | g_mfAim);
     if (o_lookOwner >= 0 && *(uint32_t*)(h + o_lookOwner) == 0) *mf &= ~g_mfView;   /* someone else's hold on the view stays, as in the game */
+    if (o_stunned >= 0) *(int32_t*)(h + o_stunned) = -1;
+    if (o_burning >= 0) *(int32_t*)(h + o_burning) = -1;
     unsigned char* it = o_equipped >= 0 ? *(unsigned char**)(h + o_equipped) : NULL; int st = -1;
+    bool op = o_type >= 0 && *(int*)(h + o_type) == 0, draw = false; int slot = equipped_slot(h);
+    if (op) *mf &= ~g_crouchFlag;   /* not the others: someone who surrendered kneels */
     if (it && g_eqReady >= 0 && o_eqState >= 0 && o_eqNext >= 0 && o_eqTimer >= 0 && o_eqDur >= 0) {
         st = *(int*)(it + o_eqState);
         if (st != g_eqReady) { *(int*)(it + o_eqState) = *(int*)(it + o_eqNext) = g_eqReady; *(int*)(it + o_eqTimer) = *(int*)(it + o_eqDur) = 0; }
-        int slot = equipped_slot(h);
-        if (((was & g_mfStand) || st != g_eqReady) && g_slotPrimary >= 0 && slot != g_slotPrimary && slot != g_slotSecondary) {
-            OnServer sv; queue_equip(h, inv_slot(h, g_slotPrimary) ? g_slotPrimary : g_slotSecondary);
-        }
+        draw = op || (was & g_mfStand) || st != g_eqReady;
     }
-    LOGV("revive: %s free to move (move flags 0x%X -> 0x%X, item in hand was in state %d)", name_of(h), was, *mf, st);
+    else if (!it) draw = op && !unarmed_by_choice(*(uint32_t*)(h + o_id));
+    draw = draw && o_inv >= 0 && g_slotPrimary >= 0 && slot != g_slotPrimary && slot != g_slotSecondary;
+    if (draw) { OnServer sv; queue_equip(h, inv_slot(h, g_slotPrimary) ? g_slotPrimary : g_slotSecondary); }
+    LOGV("revive: %s free to move (move flags 0x%X -> 0x%X, item in hand: slot %d, was in state %d%s)", name_of(h), was, *mf, slot, st, draw ? "; draws a weapon" : "");
 }
 static bool is_crouched(unsigned char* s) { return o_moveFlags >= 0 && (*(uint32_t*)(s + o_moveFlags) & g_crouchFlag) != 0; }
 /* on the grab: crouch, sidearm out (remembering what to give back) */
@@ -591,6 +638,8 @@ static int take_damage_pre(DK2ML_Regs* r, void* u)
     unsigned char* h = (unsigned char*)r->rcx; const unsigned char* dmg = (const unsigned char*)r->rdx;
     if (tdDepth == 0) { g_tdHuman = h; g_tdHealth = h && o_health >= 0 ? *(float*)(h + o_health) : 0; }
     r->scratch[0] = (h && o_health >= 0 && *(float*)(h + o_health) == INCAP_HP) ? (uint64_t)h : 0;
+    r->scratch[1] = h && o_health >= 0 && !r->scratch[0] ? (uint64_t)h : 0;
+    if (h && o_health >= 0 && *(float*)(h + o_health) > 0) unarmed_note(h);   /* 0.29.3 */
     /* 0.22.1: a revive (negative damage of type 1 or 2: the medbag, OVERPRESSURE Medical waking someone) of a body that
      * was dragged: its server copy first goes where it is drawn. During a drag only the drawn ragdoll moves, so the one
      * woken mid-drag stood up back where the drag began. */
@@ -615,6 +664,7 @@ static void take_damage_post(DK2ML_Regs* r, void* u)
         }
         else if (hp != INCAP_HP) LOGV("%s died (health %.0f)", name_of(h), hp);
     }
+    else if (r->scratch[1] && *(float*)((unsigned char*)r->scratch[1] + o_health) == INCAP_HP) server_orders_clear((unsigned char*)r->scratch[1]);   /* 0.29.7: just went down */
     unsigned char* gs = g_serverPtr ? (unsigned char*)*g_serverPtr : NULL;
     if (gs && o_campaign >= 0 && tdDepth > 0 && --tdDepth == 0) *(bool*)(gs + o_campaign) = tdSaved;
 }
@@ -675,14 +725,101 @@ static void proj_filter_init()
  * For a human at 0 health or below the call is skipped and the slot left as Die leaves it; a revived one (health back
  * above 0) gets its gun from the next state as usual.
  * 0.23.1: a revive puts the gun back while the client copy still has the downed health (the server's is already above
- * 0): skipped, the slot emptied, and the revived operator stood empty-handed until they moved. The server copy decides. */
+ * 0): skipped, the slot emptied, and the revived operator stood empty-handed until they moved. The server copy decides.
+ * 0.29.3: there is no server copy for a co-op client or in a replay, where that still happened. The state being read has
+ * the new health (sHumanState::health): it decides while one is read (state_pre, state_post), the server copy otherwise. */
+static const unsigned char* g_newState; static void* g_newStateOf; static int32_t o_hsHealth = -1;
+static void state_post(DK2ML_Regs* r, void* u) { (void)r; (void)u; g_newStateOf = NULL; g_newState = NULL; }
 static int32_t o_cInv = -1, o_cEquipped = -1, o_cEquippedSlot = -1, o_eqItem = -1; static uint32_t sz_eq;
+/* 0.29.5: Human_Client::Die takes the weapon's scope and ammo (the two slots after it) off the client's copy along with the
+ * weapon, and a shield; the revived one's states bring back only what is in hand. So a scope was gone after a revive, and
+ * with Blue Vector's HK416 the whole rifle: the weapon there is an empty cube, the rifle's model belongs to the scope.
+ * What an operator had is kept as they go down, and as the first state with health comes in they are dressed again the way
+ * the game does it at the start (Human_Client::SetInventory, which also rebuilds the sockets the parts hang on); the state
+ * being read then puts the weapon in their hand. Quantities stay as they were, used up items stay gone. */
+#define SLOTS 27
+struct Kit { uint32_t id; void* item[SLOTS]; int32_t qty[SLOTS]; bool shown[SLOTS]; };
+static Kit g_kit[32]; static int nKit;
+typedef void (*SetInvFn)(void* human, void* const* items); typedef void (*PutBackFn)(void* human, int slot);
+static SetInvFn g_setInv; static PutBackFn g_putBack; static int32_t o_eqQty = -1, o_eqNumRo = -1, o_tmpl = -1, o_tType = -1, o_hsSlot = -1;
+static unsigned char* kit_slot(unsigned char* h, int i) { return h + o_cInv + i * sz_eq; }
+/* 0.29.7: the client's copy of the orders (see server_orders_clear): the route and its branch, the corners each was drawn
+ * with, and a route being drawn */
+static int32_t o_cPath = -1, o_cBranch = -1, o_cEdit = -1, o_cEditIdx = -1, o_pCorners = -1, o_pDirty = -1;
+static void client_orders_clear(unsigned char* h)
+{
+    if (o_cPath < 0) return;
+    int pts = *(int32_t*)(h + o_cPath + o_wPts + 16), co = *(int32_t*)(h + o_cPath + o_pCorners + 16);
+    for (int i = 0; i < 2; i++) {
+        unsigned char* p = h + (i ? o_cBranch : o_cPath);
+        waypoints_empty(p); *(int32_t*)(p + o_pCorners + 16) = 0;
+        memset(p + o_pDirty, 0, 8);   /* drawn anew from the first point, as the game's own event does */
+    }
+    *(int32_t*)(h + o_cEdit) = 0; memset(h + o_cEditIdx, 0, 8);
+    if (pts || co) LOGV("orders: %s's drawn route cleared (%d points, %d corners)", name_of(h), pts, co);
+}
+static int client_die_pre(DK2ML_Regs* r, void* u)
+{
+    (void)u;
+    unsigned char* h = (unsigned char*)r->rcx, * t0 = h ? *(unsigned char**)(h + o_tmpl) : NULL;
+    if (!t0 || *(int*)(t0 + o_tType) != 0) return DK2ML_CALL_ORIGINAL;   /* operators; the client's copy has its type in the template only */
+    client_orders_clear(h);
+    uint32_t id = *(uint32_t*)(h + o_id); Kit* k = NULL;
+    for (int i = 0; i < nKit; i++) if (g_kit[i].id == id) k = &g_kit[i];
+    if (!k) { if (nKit >= 32) return DK2ML_CALL_ORIGINAL; k = &g_kit[nKit++]; memset(k, 0, sizeof *k); k->id = id; }
+    for (int i = 0; i < SLOTS; i++) {   /* a slot already emptied by an earlier fall keeps what was there */
+        unsigned char* e = kit_slot(h, i); void* t = *(void**)(e + o_eqItem); if (!t) continue;
+        k->item[i] = t; k->qty[i] = *(int32_t*)(e + o_eqQty); k->shown[i] = *(int32_t*)(e + o_eqNumRo) > 0;
+    }
+    return DK2ML_CALL_ORIGINAL;
+}
+static void dress_again(unsigned char* h)
+{
+    uint32_t id = *(uint32_t*)(h + o_id);
+    for (int n = 0; n < nKit; n++) if (g_kit[n].id == id) {
+        Kit k = g_kit[n]; g_kit[n] = g_kit[--nKit];
+        int held = *(const int32_t*)(g_newState + o_hsSlot);   /* comes back by itself */
+        int lost = 0; for (int i = 1; i < SLOTS; i++) if (i != held && k.shown[i] && *(int32_t*)(kit_slot(h, i) + o_eqNumRo) == 0) lost++;
+        if (!lost) return;
+        g_setInv(h, k.item);
+        for (int i = 1; i < SLOTS; i++) if (k.item[i]) {
+            *(int32_t*)(kit_slot(h, i) + o_eqQty) = k.qty[i];
+            if (!k.shown[i] && k.qty[i] <= 0) g_putBack(h, i);   /* takes the model of a used up item off */
+        }
+        LOGV("revive: %s dressed again (%d items' models were gone)", name_of(h), lost);
+        return;
+    }
+}
+static int state_pre(DK2ML_Regs* r, void* u)
+{
+    (void)u;
+    unsigned char* h = (unsigned char*)r->rcx; g_newStateOf = h; g_newState = (const unsigned char*)r->rdx;
+    if (h && g_newState && *(const float*)(h + o_health) <= 0.0f && *(const int32_t*)(g_newState + o_hsHealth) > 0) {
+        unsigned char* t = o_tmpl >= 0 ? *(unsigned char**)(h + o_tmpl) : NULL;
+        if (t && o_tType >= 0 && *(int*)(t + o_tType) == 0) client_orders_clear(h);
+        if (nKit && g_setInv) dress_again(h);
+    }
+    return DK2ML_CALL_ORIGINAL;
+}
+static void kit_init(void)   /* after in_hand_init: needs its state hook */
+{
+    o_tmpl = api->GetFieldOffset("Entity_Common", "m_pTemplate"); o_tType = api->GetFieldOffset("Human_Template", "type"); o_hsSlot = api->GetFieldOffset("sHumanState", "equippedItemSlot");
+    if (o_cInv < 0 || o_eqItem < 0 || !sz_eq || o_tmpl < 0 || o_tType < 0 || o_id < 0 || o_hsSlot < 0 || o_hsHealth < 0) { api->Log("a scope stays off after a revive (Human_Client's inventory not found)"); return; }
+    o_eqQty = api->GetFieldOffset("Equipment_Client", "quantity"); o_eqNumRo = api->GetFieldOffset("Equipment_Client", "numRenderObjects");
+    void* die = api->ResolveSymbol("?Die@Human_Client@@AEAAXXZ");
+    void* si = api->ResolveSymbol("?SetInventory@Human_Client@@AEAAXQEAPEBVEquipment_Template@@@Z");
+    void* pb = api->ResolveSymbol("?PutEquipmentBack@Human_Client@@AEAAXW4eType@Inventory@@@Z");
+    if (o_eqQty >= 0 && o_eqNumRo >= 0 && die && si && pb && api->GetTypeSize("Inventory_Server") == SLOTS * 8 &&
+        api->CreateSafeHook(die, client_die_pre, NULL, NULL) == DK2ML_OK && api->EnableHook(die) == DK2ML_OK) { g_putBack = (PutBackFn)pb; g_setInv = (SetInvFn)si; LOGV("revive: scopes come back too (template %d type %d, inventory %d x %u, quantity %d, models %d, state slot %d)", o_tmpl, o_tType, o_cInv, sz_eq, o_eqQty, o_eqNumRo, o_hsSlot); }
+    else api->Log("a scope stays off after a revive (Human_Client's Die, SetInventory or PutEquipmentBack not found)");
+}
 static int in_hand_pre(DK2ML_Regs* r, void* u)
 {
     (void)u;
     unsigned char* h = (unsigned char*)r->rcx; int slot = (int)r->rdx;
     if (!h || *(const float*)(h + o_health) > 0.0f) return DK2ML_CALL_ORIGINAL;
-    if (unsigned char* s = find_by_id(g_serverList, *(uint32_t*)(h + o_id))) if (*(const float*)(s + o_health) > 0.0f) return DK2ML_CALL_ORIGINAL;
+    if (g_newState && g_newStateOf == h) { if (*(const int32_t*)(g_newState + o_hsHealth) > 0) return DK2ML_CALL_ORIGINAL; }
+    else if (unsigned char* s = find_by_id(g_serverList, *(uint32_t*)(h + o_id))) if (*(const float*)(s + o_health) > 0.0f) return DK2ML_CALL_ORIGINAL;
     if (slot >= 0 && slot < 27) *(void**)(h + o_cInv + slot * sz_eq + o_eqItem) = NULL;
     *(void**)(h + o_cEquipped) = NULL; *(int*)(h + o_cEquippedSlot) = 0;
     static int logs; if (logs < 6) { logs++; LOGV("downed %s: gun not put back in hand (slot %d)", name_of(h), slot); }   /* 0.25.0 (code check 11) */
@@ -696,7 +833,48 @@ static void in_hand_init()
     void* f = api->ResolveSymbol("?PutEquipmentInHand@Human_Client@@AEAAXW4eType@Inventory@@@Z");
     bool ok = f && o_cInv >= 0 && o_cEquipped >= 0 && o_cEquippedSlot >= 0 && o_eqItem >= 0 && sz_eq && o_health >= 0 &&
               api->CreateSafeHook(f, in_hand_pre, NULL, NULL) == DK2ML_OK && api->EnableHook(f) == DK2ML_OK;
+    /* 0.29.3 */
+    o_hsHealth = api->GetFieldOffset("sHumanState", "health"); void* ns = api->ResolveSymbol("Human_Client::OnNewStateReceived");
+    if (ok && (o_hsHealth < 0 || !ns || api->CreateSafeHook(ns, state_pre, state_post, NULL) != DK2ML_OK || api->EnableHook(ns) != DK2ML_OK))
+        api->Log("Human_Client::OnNewStateReceived not hooked: someone revived may stand empty-handed until they move (co-op clients, replays)");
     api->Log(ok ? "downed bodies: no gun put back in hand" : "downed bodies: PutEquipmentInHand not hooked (a gun may flash at the map origin)");
+}
+/* 0.29.6: a revived operator's first order began where their old route had ended, and they walked to the middle of the map.
+ * A client's Path keeps the route twice: its points, and the corners it was drawn with (m_coarseWaypoints), which drawing
+ * goes on from. Human_Server::Die empties the route and the waypoints event empties the client's points, but the corners
+ * stay: the next route is drawn on from them, and the server, told only of its later points, has zeros for the first
+ * ones. Human_Client::StartPathEdit starts afresh from the operator when there are no corners; a route without points
+ * can't have any. (Clears after anything else that empties a route, too.) */
+static int32_t o_pathPts = -1, o_pathCorners = -1;
+static int path_edit_pre(DK2ML_Regs* r, void* u)
+{
+    (void)u;
+    unsigned char* h = (unsigned char*)r->rcx; if (!h || *(int32_t*)(h + o_pathPts) != 0 || *(int32_t*)(h + o_pathCorners) <= 0) return DK2ML_CALL_ORIGINAL;
+    LOGV("route: %s's old route (%d corners, no points) dropped before a new one", name_of(h), *(int32_t*)(h + o_pathCorners));
+    *(int32_t*)(h + o_pathCorners) = 0;
+    return DK2ML_CALL_ORIGINAL;
+}
+static void path_init(void)
+{
+    int32_t pa = api->GetFieldOffset("Human_Client", "m_path"), wp = api->GetFieldOffset("Path", "m_waypoints"), vp = api->GetFieldOffset("Waypoints", "m_vPoints"),
+            co = api->GetFieldOffset("Path", "m_coarseWaypoints");
+    void* f = api->ResolveSymbol("Human_Client::StartPathEdit");
+    if (pa >= 0 && wp >= 0 && vp >= 0 && co >= 0) { o_pathPts = pa + wp + vp + 16; o_pathCorners = pa + co + 16; }   /* List<T>: capacity, data at +8, count at +16 */
+    if (o_pathPts < 0 || !f || api->CreateSafeHook(f, path_edit_pre, NULL, NULL) != DK2ML_OK || api->EnableHook(f) != DK2ML_OK)
+        api->Log("someone revived may walk off on their first order (Human_Client::StartPathEdit or its route not found)");
+    /* 0.29.7 */
+    o_wPts = vp; o_wPar = api->GetFieldOffset("Waypoints", "m_vParams"); o_wIdx = api->GetFieldOffset("Waypoints", "m_iCurrentIndex");
+    o_wWait = api->GetFieldOffset("Waypoints", "m_waitTime"); o_wLoop = api->GetFieldOffset("Waypoints", "m_bLoopable");
+    bool w = o_wPts >= 0 && o_wPar >= 0 && o_wIdx >= 0 && o_wWait >= 0 && o_wLoop >= 0;
+    o_sRoute = api->GetFieldOffset("Human_Server", "m_waypoints"); o_sBranch = api->GetFieldOffset("Human_Server", "m_waypointsBranch");
+    g_delActWPs = (HumanFn)api->ResolveSymbol("Human_Server::DeleteActionWaypoints"); HumanFn send = (HumanFn)api->ResolveSymbol("Human_Server::Net_SendSetWaypointsEvent");
+    o_sBranchIdx = api->GetFieldOffset("Human_Server", "m_waypointsBranchStartIndex");
+    if (w && o_sRoute >= 0 && o_sBranch >= 0 && o_sBranchIdx >= 0 && g_delActWPs) g_sendWPs = send;
+    o_cBranch = api->GetFieldOffset("Human_Client", "m_pathBranch"); o_cEdit = api->GetFieldOffset("Human_Client", "m_pathEditMode");
+    o_cEditIdx = api->GetFieldOffset("Human_Client", "m_pathEditBranchIndices"); o_pDirty = api->GetFieldOffset("Path", "m_renderObjectDirtyIndex"); o_pCorners = co;
+    if (w && wp == 0 && pa >= 0 && co >= 0 && o_cBranch >= 0 && o_cEdit >= 0 && o_cEditIdx >= 0 && o_pDirty >= 0) o_cPath = pa;
+    if (!g_sendWPs || o_cPath < 0) api->Log("someone downed may keep movement orders (server %d, client %d)", g_sendWPs != NULL, o_cPath >= 0);
+    else LOGV("orders: cleared on a fall and a revive (server %d %d, client %d %d)", o_sRoute, o_sBranch, o_cPath, o_cBranch);
 }
 static int detonate_pre(DK2ML_Regs* r, void* u)
 {
@@ -1197,7 +1375,7 @@ static DropOrder* drop_of(uint32_t d, bool add)
     if (add) for (auto& q : g_Q) if (!q.on) { q.on = true; q.dragger = d; return &q; }
     return NULL;
 }
-static void on_map(const DK2ML_Event* e, void* u) { (void)e; (void)u; if (g_noEuphoria) return; g_smears = 0; memset(g_drags, 0, sizeof g_drags); g_cur = g_drags; rescue_reset(); memset(g_P, 0, sizeof g_P); memset(g_Q, 0, sizeof g_Q); nDragged = 0; nFell = 0; rag_reset(); g_wetN = g_wetHead = 0;
+static void on_map(const DK2ML_Event* e, void* u) { (void)e; (void)u; if (g_noEuphoria) return; g_smears = 0; memset(g_drags, 0, sizeof g_drags); g_cur = g_drags; rescue_reset(); memset(g_P, 0, sizeof g_P); memset(g_Q, 0, sizeof g_Q); nDragged = 0; nUnarmed = 0; nKit = 0; nFell = 0; rag_reset(); g_wetN = g_wetHead = 0;
     hand_reset(); menu_reset();
     for (int i = 0; i < g_nRpTracks; i++) { g_rpTracks[i].playing = g_rpTracks[i].rag = g_rpTracks[i].failed = false; g_rpTracks[i].dragger = 0; } }   /* 0.29.0: rag_reset took the replay's bodies */   /* 0.25.0 (code check 3, 4) */
 static void place_client(void* e, float x, float z, const float* fwd) { place((unsigned char*)e, x, z, fwd, true); }
@@ -2338,6 +2516,11 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* a, const DK2ML_PluginInfo* in
             if (api->GetEnumValue("eEquipmentState", "EQUIPMENT_STATE_EQUIPPED", &v) == DK2ML_OK) g_eqReady = (int)v;
             if (api->GetEnumValue("Inventory::eType", "PRIMARY_WEAPON", &v) == DK2ML_OK) g_slotPrimary = (int)v;
             o_lookOwner = api->GetFieldOffset("Human_Server", "m_lookLockOwner");
+            o_stunned = api->GetFieldOffset("Human_Server", "m_stunnedUntil"); o_burning = api->GetFieldOffset("Human_Server", "m_burningUntil");   /* 0.29.4 */
+            if (o_stunned < 0 || o_burning < 0) api->Log("someone downed while stunned or burning may stay so after a revive (fields not found)");
+            int32_t q = api->GetFieldOffset("Human_Server", "m_commandsQueue"), qh = api->GetFieldOffset("StaticQueue<Human_Server::sCommand,32>", "head"),
+                    qt = api->GetFieldOffset("StaticQueue<Human_Server::sCommand,32>", "tail");   /* 0.29.3 */
+            if (q >= 0 && qh >= 0 && qt >= 0) { o_cmdHead = q + qh; o_cmdTail = q + qt; }
             o_eqState = api->GetFieldOffset("Equipment", "m_state"); o_eqNext = api->GetFieldOffset("Equipment", "m_stateNext");
             o_eqTimer = api->GetFieldOffset("Equipment", "m_stateTimer"); o_eqDur = api->GetFieldOffset("Equipment", "m_stateDuration");
             if (o_moveFlags < 0 || !g_mfStand) api->Log("someone downed in the middle of an order may be stuck after a revive (move flags not found)");
@@ -2415,7 +2598,7 @@ DK2ML_EXPORT int DK2ML_PluginInit(const DK2ML_API* a, const DK2ML_PluginInfo* in
     fog_init();
     smear_init();
     proj_filter_init();
-    in_hand_init();
+    in_hand_init(); kit_init(); path_init();
     api->Subscribe(DK2ML_EVENT_FRAME, on_frame, NULL);
     api->Subscribe(DK2ML_EVENT_MAP_LOADED, on_map, NULL);
     if (api->PublishInterface("liller.overpressure.drag.trail", 2, &g_trailIface) != DK2ML_OK) api->Log("blood trail: interface not published");

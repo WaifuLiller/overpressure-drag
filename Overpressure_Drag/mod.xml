@@ -14,4 +14,7 @@ Credits: Levan for the drag icon &lt;3
 
 This is fully AI coded, thanks Claude. 
 git: https://github.com/WaifuLiller/overpressure-drag
-" changeNotes="" languageMod="" tags="Other"/>
+" changeNotes="Fixes for revived operators:
+- They no longer walk off in the wrong direction on their first order
+- They no longer get up with no weapon in their hands, or without their scope
+- They no longer stay stunned, burning or crouched if that's how they went down" languageMod="" tags="Other"/>
